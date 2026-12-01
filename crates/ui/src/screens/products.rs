@@ -818,6 +818,16 @@ fn draw_search(
                 app.load_products();
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(ui, t!(app.locale, "Scan barcode"), palette) {
+                app.product_scanner_open = true;
+            }
+            if app.role_policy().can_view_reports()
+                && secondary_button(ui, t!(app.locale, "Stock valuation report"), palette)
+            {
+                app.load_stock_report();
+            }
+        });
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             for (title, help) in [
