@@ -367,6 +367,9 @@ pub struct Product {
     pub unit: Option<String>,
     #[serde(default)]
     pub price: f64,
+    /// The server can omit cost for roles without financial access.
+    #[serde(default)]
+    pub cost: Option<f64>,
     #[serde(rename = "stock_quantity", default)]
     pub stock: f64,
     #[serde(rename = "low_stock_threshold", default)]
@@ -1124,6 +1127,9 @@ mod tests {
         .unwrap();
         assert_eq!(product.id, 3);
         assert_eq!(product.name, "Café");
+        assert_eq!(product.cost, None);
+        let priced: Product = serde_json::from_str(r#"{"cost": 8.5}"#).unwrap();
+        assert_eq!(priced.cost, Some(8.5));
         assert!(product.tracks_inventory());
         assert!(!product.is_out_of_stock());
     }

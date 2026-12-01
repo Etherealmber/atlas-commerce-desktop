@@ -892,7 +892,12 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
             app.product_editor = Some(ProductEditor::new());
         }
     }
-    for product in products.iter().skip(page * 20).take(20) {
+    let paged: Vec<_> = products.iter().skip(page * 20).take(20).collect();
+    if !paged.is_empty() && ui.available_width() >= 1000.0 {
+        catalog_table(app, ui, palette, &paged);
+        return;
+    }
+    for product in paged {
         ui.push_id(("catalog-product", product.id), |ui| {
             card(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -945,12 +950,12 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
                         },
                     );
                     if wide {
-                        product_actions(app, ui, palette, product);
+                        product_actions(app, ui, palette, product, true);
                     }
                 });
                 if !wide {
                     ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| product_actions(app, ui, palette, product));
+                    ui.horizontal_wrapped(|ui| product_actions(app, ui, palette, product, true));
                 }
             });
             ui.add_space(8.0);
@@ -958,8 +963,119 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
     }
 }
 
-fn product_actions(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, product: &Product) {
-    if app.role_policy().show_prices() {
+/// Desktop list view, preserving the same role checks and mutation handlers as
+/// the narrow cards. Missing cost remains unknown, never a fabricated zero.
+fn catalog_table(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, products: &[&Product]) {
+    let can_view_money = app.role_policy().show_prices();
+    let can_view_cost = app.role_policy().can_delete_products();
+    let currency = app
+        .dashboard
+        .data
+        .as_ref()
+        .map(|data| data.currency())
+        .unwrap_or("MAD")
+        .to_owned();
+    card(palette).show(ui, |ui| {
+        ui.set_width((ui.available_width() - 34.0).max(1.0));
+        egui::Grid::new("product-catalog-table")
+            .spacing(vec2(12.0, 12.0))
+            .striped(true)
+            .show(ui, |ui| {
+                for title in ["NOM", "RÉFÉRENCE", "CATÉGORIE"] {
+                    ui.label(
+                        RichText::new(title)
+                            .font(crate::fonts::bold(10.9))
+                            .color(palette.secondary),
+                    );
+                }
+                if can_view_money {
+                    ui.label(
+                        RichText::new("PRIX")
+                            .font(crate::fonts::bold(10.9))
+                            .color(palette.secondary),
+                    );
+                }
+                if can_view_cost {
+                    ui.label(
+                        RichText::new("COÛT")
+                            .font(crate::fonts::bold(10.9))
+                            .color(palette.secondary),
+                    );
+                }
+                for title in ["STOCK", "STATUT", "ACTIONS"] {
+                    ui.label(
+                        RichText::new(title)
+                            .font(crate::fonts::bold(10.9))
+                            .color(palette.secondary),
+                    );
+                }
+                ui.end_row();
+                for product in products {
+                    ui.push_id(("catalog-table-product", product.id), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&product.name).strong().color(palette.text),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            product
+                                .sku
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("—"),
+                        );
+                        ui.label(
+                            product
+                                .category
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("—"),
+                        );
+                        if can_view_money {
+                            ui.label(atlas_core::format::money(product.price, &currency));
+                        }
+                        if can_view_cost {
+                            ui.label(
+                                product
+                                    .cost
+                                    .filter(|value| value.is_finite())
+                                    .map(|value| atlas_core::format::money(value, &currency))
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                        }
+                        stock_pill(ui, app.locale, palette, product);
+                        pill(
+                            ui,
+                            if product.is_active == 0 {
+                                "Inactif"
+                            } else {
+                                "Actif"
+                            },
+                            palette.surface_hover,
+                            palette.secondary,
+                        );
+                        ui.vertical(|ui| {
+                            ui.set_max_width(430.0);
+                            ui.horizontal_wrapped(|ui| {
+                                product_actions(app, ui, palette, product, false)
+                            });
+                        });
+                    });
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn product_actions(
+    app: &mut AtlasApp,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    product: &Product,
+    show_summary: bool,
+) {
+    if show_summary && app.role_policy().show_prices() {
         let currency = app
             .dashboard
             .data
@@ -973,7 +1089,9 @@ fn product_actions(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, pro
                 .size(13.5),
         );
     }
-    stock_pill(ui, app.locale, palette, product);
+    if show_summary {
+        stock_pill(ui, app.locale, palette, product);
+    }
     if product.tracks_inventory()
         && app.role_policy().can_manage_stock()
         && secondary_button(ui, t!(app.locale, "Adjust stock"), palette)
