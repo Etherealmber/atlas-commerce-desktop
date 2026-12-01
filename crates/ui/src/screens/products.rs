@@ -421,40 +421,31 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         draw_history_page(app, ui, palette);
         return;
     }
-    ui.add_space(8.0);
-    page_title(ui, t!(app.locale, "Products"), palette);
-    ui.add_space(12.0);
-
-    // Keep these tools available on demand, without embedding separate
-    // scanner and report blocks above the catalogue.
-    ui.horizontal_wrapped(|ui| {
-        if secondary_button(ui, t!(app.locale, "Scan barcode"), palette) {
-            app.product_scanner_open = true;
-        }
-        if app.role_policy().can_view_reports()
-            && secondary_button(ui, t!(app.locale, "Stock valuation report"), palette)
-        {
-            app.load_stock_report();
-        }
-    });
-    ui.add_space(10.0);
-
-    draw_search(app, ui, palette);
+    // The catalogue endpoint is capped at 300 records; these metrics describe
+    // the loaded response rather than inventing a server-wide total.
+    let products = app.products.data.clone().unwrap_or_default();
+    let filters_id = egui::Id::new("product-catalog-filters");
+    let mut filters = ui
+        .ctx()
+        .data(|data| data.get_temp::<CatalogFilters>(filters_id))
+        .unwrap_or_default();
+    let filtered = filtered_products(&products, &app.product_search, &filters);
+    if app.products.data.is_some() {
+        catalog_metrics(ui, palette, &products, filtered.len());
+        ui.add_space(12.0);
+    }
+    draw_search(app, ui, palette, &products, &mut filters);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(filters_id, filters.clone()));
     ui.add_space(10.0);
 
     if let Some(error) = app.products.error.clone() {
         error_banner(ui, &error, palette);
         ui.add_space(10.0);
     }
-
     if app.products.loading && app.products.data.is_none() {
         widgets::product_list_skeleton(ui, palette, app.settings.reduced_motion);
-    } else if app
-        .products
-        .data
-        .as_ref()
-        .is_none_or(|items| items.is_empty())
-    {
+    } else if app.products.data.is_none() {
         empty_state(
             ui,
             Icon::Package,
@@ -463,7 +454,9 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             palette,
         );
     } else {
-        product_list(app, ui, palette);
+        // Recompute after editing filters in the same frame.
+        let filtered = filtered_products(&products, &app.product_search, &filters);
+        product_list(app, ui, palette, &filtered);
     }
 }
 
@@ -626,33 +619,241 @@ pub(crate) fn product_search_id() -> egui::Id {
     egui::Id::new("product-search")
 }
 
-fn draw_search(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
+#[derive(Clone, Default)]
+struct CatalogFilters {
+    category: String,
+    stock: StockFilter,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StockFilter {
+    #[default]
+    All,
+    Ok,
+    Low,
+    Out,
+}
+
+fn filtered_products(products: &[Product], query: &str, filters: &CatalogFilters) -> Vec<Product> {
+    let query = query.trim().to_lowercase();
+    products
+        .iter()
+        .filter(|product| {
+            let matches_text = query.is_empty()
+                || [
+                    &product.name,
+                    product.sku.as_ref().unwrap_or(&product.name),
+                    product.barcode.as_ref().unwrap_or(&product.name),
+                ]
+                .iter()
+                .any(|value| value.to_lowercase().contains(&query));
+            let matches_category = filters.category.is_empty()
+                || product.category.as_deref() == Some(filters.category.as_str());
+            let matches_stock = match filters.stock {
+                StockFilter::All => true,
+                StockFilter::Ok => {
+                    product.tracks_inventory() && product.stock > product.threshold()
+                }
+                StockFilter::Low => {
+                    product.tracks_inventory()
+                        && product.stock > 0.0
+                        && product.stock <= product.threshold()
+                }
+                StockFilter::Out => product.tracks_inventory() && product.stock <= 0.0,
+            };
+            matches_text && matches_category && matches_stock
+        })
+        .cloned()
+        .collect()
+}
+
+fn catalog_metrics(ui: &mut egui::Ui, palette: &Palette, products: &[Product], shown: usize) {
+    let tracked = products.iter().filter(|p| p.tracks_inventory());
+    let metrics = [
+        ("PRODUITS", products.len(), "catalogue chargé"),
+        ("AFFICHÉS", shown, "filtre actuel"),
+        (
+            "SKU / CB",
+            products
+                .iter()
+                .filter(|p| {
+                    p.sku.as_deref().is_some_and(|s| !s.is_empty())
+                        || p.barcode.as_deref().is_some_and(|s| !s.is_empty())
+                })
+                .count(),
+            "références",
+        ),
+        (
+            "OK",
+            tracked.clone().filter(|p| p.stock > p.threshold()).count(),
+            "au-dessus du seuil",
+        ),
+        (
+            "STOCK BAS",
+            tracked
+                .clone()
+                .filter(|p| p.stock > 0.0 && p.stock <= p.threshold())
+                .count(),
+            "≤ seuil",
+        ),
+        (
+            "RUPTURE",
+            tracked.filter(|p| p.stock <= 0.0).count(),
+            "quantité nulle",
+        ),
+    ];
+    let cols = ((ui.available_width() + 12.0) / 160.0)
+        .floor()
+        .clamp(1.0, 6.0) as usize;
+    for row in metrics.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (column, (label, value, hint)) in columns.iter_mut().zip(row) {
+                let width = (column.available_width() - 34.0).max(1.0);
+                card(palette).show(column, |ui| {
+                    ui.set_width(width);
+                    ui.label(
+                        RichText::new(*label)
+                            .font(crate::fonts::semibold(11.0))
+                            .color(palette.secondary),
+                    );
+                    ui.label(
+                        RichText::new(value.to_string())
+                            .font(crate::fonts::bold(24.0))
+                            .color(palette.text),
+                    );
+                    ui.label(RichText::new(*hint).size(11.0).color(palette.secondary));
+                });
+            }
+        });
+        ui.add_space(8.0);
+    }
+}
+
+fn draw_search(
+    app: &mut AtlasApp,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    products: &[Product],
+    filters: &mut CatalogFilters,
+) {
+    let mut categories: Vec<_> = products
+        .iter()
+        .filter_map(|p| p.category.as_deref())
+        .filter(|c| !c.is_empty())
+        .collect();
+    categories.sort_unstable();
+    categories.dedup();
     card(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.set_width((ui.available_width() - 34.0).max(1.0));
+        ui.horizontal_wrapped(|ui| {
             icon(ui, Icon::Search, palette.secondary, 18.0);
-            let field_width = (ui.available_width() - 130.0).max(40.0);
+            let width = (ui.available_width() - 400.0).max(130.0);
             let response = ui.add_sized(
-                [field_width, crate::theme::TARGET_MIN_HEIGHT],
+                [width, 40.0],
                 egui::TextEdit::singleline(&mut app.product_search)
                     .id(product_search_id())
-                    .hint_text(t!(app.locale, "Search by name, SKU or barcode"))
+                    .hint_text("Nom, référence ou code-barres…")
                     .margin(egui::Margin::symmetric(14, 8))
                     .clip_text(true),
             );
             if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 app.load_products();
             }
+            egui::ComboBox::from_id_salt("product-category-filter")
+                .width(150.0)
+                .selected_text(if filters.category.is_empty() {
+                    "Toutes catégories"
+                } else {
+                    &filters.category
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut filters.category, String::new(), "Toutes catégories");
+                    for category in &categories {
+                        ui.selectable_value(
+                            &mut filters.category,
+                            (*category).to_owned(),
+                            *category,
+                        );
+                    }
+                });
+            egui::ComboBox::from_id_salt("product-stock-filter")
+                .width(145.0)
+                .selected_text(match filters.stock {
+                    StockFilter::All => "Tous les niveaux",
+                    StockFilter::Ok => "En stock",
+                    StockFilter::Low => "Stock bas",
+                    StockFilter::Out => "Rupture",
+                })
+                .show_ui(ui, |ui| {
+                    for (value, label) in [
+                        (StockFilter::All, "Tous les niveaux"),
+                        (StockFilter::Ok, "En stock"),
+                        (StockFilter::Low, "Stock bas"),
+                        (StockFilter::Out, "Rupture"),
+                    ] {
+                        ui.selectable_value(&mut filters.stock, value, label);
+                    }
+                });
             if secondary_button(ui, t!(app.locale, "Search"), palette) {
                 app.load_products();
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            for (title, help) in [
+                ("OK", "au-dessus du seuil"),
+                ("BAS", "≤ seuil"),
+                ("RUPTURE", "quantité nulle"),
+            ] {
+                pill(ui, title, palette.surface_hover, palette.secondary);
+                ui.label(RichText::new(help).color(palette.secondary).size(12.0));
             }
         });
     });
 }
 
-fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
-    let products = app.products.data.clone().unwrap_or_default();
-    for product in products {
+fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, products: &[Product]) {
+    let page_id = egui::Id::new("products-page-index");
+    let pages = products.len().div_ceil(20).max(1);
+    let mut page = ui
+        .ctx()
+        .data(|data| data.get_temp::<usize>(page_id))
+        .unwrap_or(0)
+        .min(pages - 1);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("{} éléments · 20 par page", products.len()))
+                .color(palette.secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(page + 1 < pages, egui::Button::new("›"))
+                .clicked()
+            {
+                page += 1;
+            }
+            ui.label(format!("{} / {}", page + 1, pages));
+            if ui.add_enabled(page > 0, egui::Button::new("‹")).clicked() {
+                page -= 1;
+            }
+        });
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(page_id, page));
+    if products.is_empty() {
+        empty_state(
+            ui,
+            Icon::Package,
+            "Aucun produit",
+            "Essayez une autre recherche ou ajoutez un produit.",
+            palette,
+        );
+        if app.role_policy().can_edit_prices()
+            && primary_button(ui, "Ajouter un produit", palette, true)
+        {
+            app.product_editor = Some(ProductEditor::new());
+        }
+    }
+    for product in products.iter().skip(page * 20).take(20) {
         card(palette).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let wide = ui.available_width() >= 1120.0;
@@ -704,12 +905,12 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
                     },
                 );
                 if wide {
-                    product_actions(app, ui, palette, &product);
+                    product_actions(app, ui, palette, product);
                 }
             });
             if !wide {
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| product_actions(app, ui, palette, &product));
+                ui.horizontal_wrapped(|ui| product_actions(app, ui, palette, product));
             }
         });
         ui.add_space(8.0);
@@ -2216,5 +2417,55 @@ mod product_editor_tests {
         }
         editor.price = "1,5".into();
         assert_eq!(editor.parse().unwrap().price, 1.5);
+    }
+}
+
+#[cfg(test)]
+mod catalog_filter_tests {
+    use super::{CatalogFilters, Product, StockFilter, filtered_products};
+
+    #[test]
+    fn filters_distinguish_low_out_and_untracked_and_search_sku() {
+        let products = vec![
+            Product {
+                name: "Marbre".into(),
+                sku: Some("SKU-42".into()),
+                category: Some("Pierre".into()),
+                stock: 2.0,
+                low_stock_threshold: Some(3.0),
+                track_inventory: 1,
+                ..Default::default()
+            },
+            Product {
+                name: "Granite".into(),
+                category: Some("Pierre".into()),
+                stock: 0.0,
+                track_inventory: 1,
+                ..Default::default()
+            },
+            Product {
+                name: "Service".into(),
+                stock: 0.0,
+                track_inventory: 0,
+                ..Default::default()
+            },
+        ];
+        let filters = CatalogFilters {
+            category: "Pierre".into(),
+            stock: StockFilter::Low,
+        };
+        assert_eq!(filtered_products(&products, "sku-42", &filters).len(), 1);
+        let filters = CatalogFilters {
+            category: String::new(),
+            stock: StockFilter::Out,
+        };
+        assert_eq!(
+            filtered_products(&products, "", &filters)[0].name,
+            "Granite"
+        );
+        assert_eq!(
+            filtered_products(&products, "", &CatalogFilters::default()).len(),
+            3
+        );
     }
 }
