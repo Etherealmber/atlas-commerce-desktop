@@ -415,6 +415,7 @@ pub enum SettingsFocus {
     General,
     Profile,
     Integrations,
+    Agent,
     /// Opens company attendance controls without changing the underlying route.
     Attendance,
     /// Jumps to the updates/about area (release notes and repository links).

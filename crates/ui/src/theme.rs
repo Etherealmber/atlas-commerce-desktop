@@ -1,5 +1,5 @@
 //! Central desktop palette and widget tokens. The default light palette uses
-//! Bento slate surfaces; dark and custom palettes remain available.
+//! opaque Fluent-inspired surfaces; dark and custom palettes remain available.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -25,10 +25,6 @@ pub struct Palette {
     pub accent: Color32,
     pub accent_hover: Color32,
     pub on_accent: Color32,
-    /// Copper is a decorative accent, not the primary action color.
-    pub copper: Color32,
-    pub copper_soft: Color32,
-    pub copper_border: Color32,
     pub danger: Color32,
     pub warning: Color32,
     pub overlay: Color32,
@@ -54,29 +50,29 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Default dark slate surfaces, with high-contrast ink and neutral actions.
+    /// The product default. Tokens mirror the web app's dark scheme:
+    /// `#111113` background, a subtly lifted `#17171a` chrome, `#1c1c1f`
+    /// paper, `#27272a` hover, `#2a2a2e` lines, `#f4f4f5` ink, `#a1a1aa`
+    /// muted and a white primary carrying near-black (`#0a0a0a`) text.
     #[must_use]
     pub fn dark() -> Self {
         Self {
             dark: true,
-            window: hex(0x12, 0x12, 0x15),
-            panel: hex(0x18, 0x18, 0x1b),
-            surface: hex(0x18, 0x18, 0x1b),
-            surface_hover: hex(0x29, 0x29, 0x2f),
-            surface_active: hex(0x29, 0x29, 0x2f),
-            outline: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-            text: hex(0xf4, 0xf4, 0xf6),
+            window: hex(0x11, 0x11, 0x13),
+            panel: hex(0x17, 0x17, 0x1a),
+            surface: hex(0x1c, 0x1c, 0x1f),
+            surface_hover: hex(0x27, 0x27, 0x2a),
+            surface_active: hex(0x27, 0x27, 0x2a),
+            outline: hex(0x2a, 0x2a, 0x2e),
+            text: hex(0xf4, 0xf4, 0xf5),
             secondary: hex(0xa1, 0xa1, 0xaa),
             dim: hex(0x71, 0x71, 0x7a),
-            accent: hex(0xe2, 0xe4, 0xec),
+            accent: hex(0xfa, 0xfa, 0xfa),
             accent_hover: hex(0xe4, 0xe4, 0xe7),
-            on_accent: hex(0x12, 0x12, 0x15),
-            copper: hex(0xea, 0xb3, 0x7d),
-            copper_soft: Color32::from_rgba_unmultiplied(212, 165, 116, 31),
-            copper_border: Color32::from_rgba_unmultiplied(212, 165, 116, 66),
+            on_accent: hex(0x0a, 0x0a, 0x0a),
             danger: hex(0xf8, 0x71, 0x71),
             warning: hex(0xfb, 0xbf, 0x24),
-            overlay: hex(0x18, 0x18, 0x1b),
+            overlay: hex(0x1c, 0x1c, 0x1f),
             // SOURCED-FROM: Theme.kt badge saffron, counters only.
             badge: hex(0xf5, 0x9e, 0x0b),
             on_badge: hex(0x0a, 0x0a, 0x0a),
@@ -94,26 +90,23 @@ impl Palette {
         }
     }
 
-    /// Light slate workspace with neutral primary actions and semantic status colours.
+    /// Solid Fluent-inspired light workspace and semantic status colours.
     #[must_use]
     pub fn light() -> Self {
         Self {
             dark: false,
-            window: hex(0xf4, 0xf5, 0xf7),
+            window: hex(0xf3, 0xf4, 0xf6),
             panel: hex(0xff, 0xff, 0xff),
             surface: hex(0xff, 0xff, 0xff),
-            surface_hover: hex(0xf1, 0xf5, 0xf9),
-            surface_active: hex(0xe2, 0xe8, 0xf0),
-            outline: hex(0xe8, 0xea, 0xef),
-            text: hex(0x0f, 0x17, 0x2a),
-            secondary: hex(0x64, 0x74, 0x8b),
-            dim: hex(0x94, 0xa3, 0xb8),
-            accent: hex(0x0a, 0x0a, 0x0a),
-            accent_hover: hex(0x1e, 0x29, 0x3b),
-            on_accent: hex(0xfa, 0xfa, 0xfa),
-            copper: hex(0xb8, 0x73, 0x33),
-            copper_soft: Color32::from_rgba_unmultiplied(184, 115, 51, 26),
-            copper_border: Color32::from_rgba_unmultiplied(184, 115, 51, 56),
+            surface_hover: hex(0xed, 0xeb, 0xe9),
+            surface_active: hex(0xeb, 0xf3, 0xfc),
+            outline: hex(0xe1, 0xdf, 0xdd),
+            text: hex(0x24, 0x24, 0x24),
+            secondary: hex(0x61, 0x61, 0x61),
+            dim: hex(0x61, 0x61, 0x61),
+            accent: hex(0x0f, 0x6c, 0xbd),
+            accent_hover: hex(0x11, 0x5e, 0xa3),
+            on_accent: hex(0xff, 0xff, 0xff),
             danger: hex(0xa4, 0x26, 0x2c),
             warning: hex(0x8a, 0x53, 0x00),
             overlay: hex(0xff, 0xff, 0xff),
@@ -140,10 +133,10 @@ const fn hex(r: u8, g: u8, b: u8) -> Color32 {
 }
 
 /// Desktop radius scale for controls, cards and larger panels.
-pub const RADIUS_CONTROL: u8 = 10;
-pub const RADIUS_CARD: u8 = 16;
-pub const RADIUS_LARGE: u8 = 16;
-pub const RADIUS_HERO: u8 = 20;
+pub const RADIUS_CONTROL: u8 = 8;
+pub const RADIUS_CARD: u8 = 10;
+pub const RADIUS_LARGE: u8 = 8;
+pub const RADIUS_HERO: u8 = 8;
 
 /// Minimum interactive target (master parity spec §4): every control is at
 /// least 44 px tall; the primary action sits at 48 px (Android primary is
@@ -186,9 +179,6 @@ impl PaletteTrait for Palette {
             "accent" => &mut self.accent,
             "accent_hover" => &mut self.accent_hover,
             "on_accent" => &mut self.on_accent,
-            "copper" => &mut self.copper,
-            "copper_soft" => &mut self.copper_soft,
-            "copper_border" => &mut self.copper_border,
             "danger" => &mut self.danger,
             "warning" => &mut self.warning,
             "overlay" => &mut self.overlay,
@@ -404,11 +394,7 @@ fn apply_to_style(style: &mut Style, palette: &Palette, reduced_motion: bool) {
 
     visuals.panel_fill = palette.window;
     visuals.window_fill = palette.overlay;
-    visuals.extreme_bg_color = if palette.dark {
-        hex(0x20, 0x20, 0x24)
-    } else {
-        palette.surface
-    };
+    visuals.extreme_bg_color = palette.surface;
     visuals.faint_bg_color = palette.surface;
     visuals.code_bg_color = palette.surface;
     visuals.override_text_color = Some(palette.text);
@@ -612,33 +598,21 @@ mod tests {
     }
 
     #[test]
-    fn default_tokens_match_the_slate_palette_in_both_modes() {
+    fn light_tokens_match_fluent_and_dark_remains_available() {
         // Keep the selected light surfaces opaque and high contrast.
         let dark = Palette::dark();
         let light = Palette::light();
-        assert_eq!(dark.window, hex(0x12, 0x12, 0x15));
-        assert_eq!(dark.panel, hex(0x18, 0x18, 0x1b));
-        assert_eq!(dark.surface, hex(0x18, 0x18, 0x1b));
-        assert_eq!(dark.overlay, hex(0x18, 0x18, 0x1b));
-        assert_eq!(dark.surface_hover, hex(0x29, 0x29, 0x2f));
-        assert_eq!(dark.surface_active, hex(0x29, 0x29, 0x2f));
-        assert_eq!(dark.accent, hex(0xe2, 0xe4, 0xec));
-        assert_eq!(dark.accent_hover, hex(0xe4, 0xe4, 0xe7));
-        assert_eq!(dark.on_accent, dark.window);
-        assert_eq!(
-            dark.outline,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-        );
-        assert_eq!(dark.copper, hex(0xea, 0xb3, 0x7d));
-        assert_eq!(light.copper, hex(0xb8, 0x73, 0x33));
-        assert_eq!(dark.text, hex(0xf4, 0xf4, 0xf6));
+        assert_eq!(dark.window, hex(0x11, 0x11, 0x13));
+        assert_eq!(dark.surface, hex(0x1c, 0x1c, 0x1f));
+        assert_eq!(dark.outline, hex(0x2a, 0x2a, 0x2e));
+        assert_eq!(dark.text, hex(0xf4, 0xf4, 0xf5));
         assert_eq!(dark.secondary, hex(0xa1, 0xa1, 0xaa));
         // Dark mode has no shadow at all (--ac-shadow: none).
         assert_eq!(dark.shadow, Color32::TRANSPARENT);
-        assert_eq!(light.window, hex(0xf4, 0xf5, 0xf7));
+        assert_eq!(light.window, hex(0xf3, 0xf4, 0xf6));
         assert_eq!(light.surface, hex(0xff, 0xff, 0xff));
         assert_eq!(light.panel, hex(0xff, 0xff, 0xff));
-        assert_eq!(light.accent, hex(0x0a, 0x0a, 0x0a));
+        assert_eq!(light.accent, hex(0x0f, 0x6c, 0xbd));
         for color in [
             light.window,
             light.panel,
@@ -648,9 +622,9 @@ mod tests {
         ] {
             assert_eq!(color.a(), 255);
         }
-        assert_eq!(light.text, hex(0x0f, 0x17, 0x2a));
-        assert_eq!(light.secondary, hex(0x64, 0x74, 0x8b));
-        assert_eq!(light.outline, hex(0xe8, 0xea, 0xef));
+        assert_eq!(light.text, hex(0x24, 0x24, 0x24));
+        assert_eq!(light.secondary, hex(0x61, 0x61, 0x61));
+        assert_eq!(light.outline, hex(0xe1, 0xdf, 0xdd));
         assert_eq!(
             light.shadow,
             Color32::from_rgba_unmultiplied(15, 23, 42, 10)

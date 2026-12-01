@@ -108,6 +108,7 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &Context, palette: &Pale
     ctx.data_mut(|data| data.insert_temp(egui::Id::new(SETTINGS_OPEN_ID), true));
     match app.settings_focus {
         SettingsFocus::Profile => active = SettingsPanel::Profile,
+        SettingsFocus::Agent => active = SettingsPanel::Agent,
         SettingsFocus::Integrations if is_admin(app) => active = SettingsPanel::Integrations,
         SettingsFocus::Attendance if is_admin(app) => active = SettingsPanel::Attendance,
         SettingsFocus::About => active = SettingsPanel::Updates,

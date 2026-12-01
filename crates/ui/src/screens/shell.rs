@@ -103,9 +103,7 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
         )
     );
     let drawer_visible = app.agent_drawer_open && agent_available;
-    let drawer_width = (viewport_width * 0.42)
-        .clamp(280.0, 440.0)
-        .min((viewport_width - rail_width - 32.0).max(1.0));
+    let drawer_width = 380.0_f32.min((viewport_width - rail_width - 32.0).max(1.0));
     let top_actions_slot =
         if viewport_width >= 1360.0 && !drawer_visible && topbar_rect.is_positive() {
             let footprint = fastframe_titlebar::footprint(ctx, TITLEBAR_HEIGHT);
@@ -121,28 +119,63 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(palette.panel)
+                    .fill(if palette.dark {
+                        egui::Color32::from_rgb(24, 24, 27)
+                    } else {
+                        egui::Color32::from_rgb(250, 250, 250)
+                    })
                     .stroke(egui::Stroke::new(1.0, palette.outline))
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
+                        ui.set_min_width(155.0);
                         ui.label(
                             RichText::new("Atlas Agent")
                                 .color(palette.text)
-                                .strong()
-                                .size(17.0),
+                                .font(crate::fonts::semibold(16.0)),
                         );
                         ui.label(
-                            RichText::new(t!(app.locale, "Here to help with your shop."))
+                            RichText::new("Je suis là pour vous aider…")
                                 .color(palette.secondary)
-                                .size(12.0),
+                                .size(11.0),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if secondary_button(ui, t!(app.locale, "Close"), palette) {
+                        if ui
+                            .add_sized([36.0, 36.0], egui::Button::new("×").corner_radius(12.0))
+                            .on_hover_text("Fermer")
+                            .clicked()
+                        {
                             app.agent_drawer_open = false;
+                        }
+                        if ui
+                            .add_sized([36.0, 36.0], egui::Button::new("⚙").corner_radius(12.0))
+                            .on_hover_text("Paramètres Atlas Agent")
+                            .clicked()
+                        {
+                            app.settings_focus = crate::state::SettingsFocus::Agent;
+                            app.open_settings();
+                        }
+                        if ui
+                            .add_enabled(
+                                !app.agent.busy,
+                                egui::Button::new("+")
+                                    .min_size(vec2(36.0, 36.0))
+                                    .corner_radius(12.0),
+                            )
+                            .on_hover_text("Nouvelle conversation")
+                            .clicked()
+                        {
+                            super::agent::new_conversation(app);
+                        }
+                        if ui
+                            .add_sized([36.0, 36.0], egui::Button::new("◷").corner_radius(12.0))
+                            .on_hover_text("Historique des conversations")
+                            .clicked()
+                        {
+                            super::agent::toggle_history(app);
                         }
                     });
                 });

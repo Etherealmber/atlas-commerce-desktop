@@ -5,7 +5,7 @@ use crate::icons::Icon;
 use crate::state::{AtlasApp, ChatMessage};
 use crate::t;
 use crate::theme::Palette;
-use crate::widgets::{card, icon, info_banner, pill, primary_button, secondary_button};
+use crate::widgets::{card, icon, info_banner, primary_button, secondary_button};
 use egui::RichText;
 use std::time::Instant;
 
@@ -25,37 +25,24 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
     }
 
     ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        if let crate::state::Screen::Shell(route) = app.screen {
-            let (_, name) = super::shell::route_meta(app.locale, route);
-            pill(
-                ui,
-                format!("{} · {name}", t!(app.locale, "Current page")),
-                palette.surface_active,
-                palette.secondary,
-            );
-        }
-        if secondary_button(ui, t!(app.locale, "History"), palette) {
-            app.agent.history_open = !app.agent.history_open;
-            if app.agent.history_open
-                && app.agent.history_list.data.is_none()
-                && !app.agent.history_list.loading
-                && let Some(client) = app.client.clone()
-            {
-                app.agent.history_list.start(
-                    app.runner
-                        .spawn(async move { client.agent_threads().await }),
+    if let crate::state::Screen::Shell(route) = app.screen {
+        let (_, name) = super::shell::route_meta(app.locale, route);
+        card(palette)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("PAGE ACTUELLE")
+                        .font(crate::fonts::semibold(10.0))
+                        .color(palette.secondary),
                 );
-            }
-        }
-        ui.add_enabled_ui(!app.agent.busy, |ui| {
-            if secondary_button(ui, t!(app.locale, "New conversation"), palette) {
-                app.agent.messages.clear();
-                app.agent.thread_id.clear();
-                app.agent.draft.clear();
-            }
-        });
-    });
+                ui.label(
+                    RichText::new(name)
+                        .font(crate::fonts::semibold(14.0))
+                        .color(palette.text),
+                );
+            });
+    }
     if app.agent.history_open {
         draw_history(app, ui, palette);
         return;
@@ -112,26 +99,20 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
                     agent_skeleton(ui, palette, app.settings.reduced_motion, 2);
                 } else if app.agent.messages.is_empty() {
                     ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        crate::branding::mark(ui, palette, 32.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("Atlas Agent")
-                                    .color(palette.text)
-                                    .strong()
-                                    .size(17.0),
-                            );
-                            ui.label(
-                                RichText::new(t!(app.locale, "How can I help with your shop?"))
-                                    .color(palette.secondary),
-                            );
-                        });
+                    ui.vertical_centered(|ui| {
+                        crate::branding::mark(ui, palette, 40.0);
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Bonjour")
+                                .font(crate::fonts::bold(20.0))
+                                .color(palette.text),
+                        );
+                        ui.label(
+                            RichText::new("Comment puis-je vous aider aujourd’hui ?")
+                                .color(palette.secondary)
+                                .size(13.0),
+                        );
                     });
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(t!(app.locale, "Ask about sales, stock or your daily work."))
-                            .color(palette.secondary),
-                    );
                 } else {
                     for message in &app.agent.messages {
                         chat_bubble(ui, palette, app.locale, message);
@@ -144,16 +125,21 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             });
     });
     ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(!app.agent.busy, |ui| {
-            if secondary_button(ui, t!(app.locale, "Low stock"), palette) {
-                app.agent.draft = t!(app.locale, "Summarize low stock.").into_owned();
-            }
-            if secondary_button(ui, t!(app.locale, "Daily report"), palette) {
-                app.agent.draft = t!(app.locale, "Summarize today's sales.").into_owned();
-            }
+    if app.agent.messages.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!app.agent.busy, |ui| {
+                for (label, prompt) in [
+                    ("Nouveau client", "Nouveau client"),
+                    ("Dépense", "Dépense"),
+                    ("Rapport du jour", "Rapport du jour"),
+                ] {
+                    if secondary_button(ui, label, palette) {
+                        app.agent.draft = prompt.to_owned();
+                    }
+                }
+            });
         });
-    });
+    }
     ui.add_space(6.0);
     let blocked = app
         .agent
@@ -193,6 +179,31 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
                 }
             });
         });
+}
+
+/// Toggle history without losing the current draft or conversation.
+pub(super) fn toggle_history(app: &mut AtlasApp) {
+    app.agent.history_open = !app.agent.history_open;
+    if app.agent.history_open
+        && app.agent.history_list.data.is_none()
+        && !app.agent.history_list.loading
+        && let Some(client) = app.client.clone()
+    {
+        app.agent.history_list.start(
+            app.runner
+                .spawn(async move { client.agent_threads().await }),
+        );
+    }
+}
+
+/// Never replace a conversation while its request is in flight.
+pub(super) fn new_conversation(app: &mut AtlasApp) {
+    if !app.agent.busy {
+        app.agent.messages.clear();
+        app.agent.thread_id.clear();
+        app.agent.draft.clear();
+        app.agent.history_open = false;
+    }
 }
 
 /// Read-only access to the web client's thread snapshots. A snapshot is not
