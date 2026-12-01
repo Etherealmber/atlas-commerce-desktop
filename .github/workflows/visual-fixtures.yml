@@ -159,7 +159,7 @@ jobs:
               fi
               if [ "$page" = agent ]; then
                 # Click the visible close control in the 1280x800 fixture.
-                xdotool mousemove 1230 90 click 1
+                xdotool mousemove 1248 114 click 1
                 sleep 2
                 import -window root visual-output/agent-closed.png
                 changed=$(compare -metric AE "visual-output/agent.png" visual-output/agent-closed.png null: 2>&1 || true)
