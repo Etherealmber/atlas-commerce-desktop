@@ -585,7 +585,7 @@ fn draw_content(
             crate::motion::standard,
         )
     };
-    if !actions_in_top_band {
+    if !actions_in_top_band && !matches!(app.screen, Screen::Shell(Route::Dashboard)) {
         // Right-to-left actions center within their available height. Bound the
         // row explicitly so it cannot consume the entire page before the
         // route scroll area is laid out.

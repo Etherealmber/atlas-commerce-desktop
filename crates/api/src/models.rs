@@ -283,6 +283,13 @@ pub struct Dashboard {
     pub current_balance: Option<f64>,
     #[serde(rename = "startingBalance", default)]
     pub starting_balance: f64,
+    #[serde(
+        rename = "todayRevenue",
+        alias = "today_revenue",
+        alias = "salesToday",
+        default
+    )]
+    pub today_revenue: Option<f64>,
     #[serde(rename = "stockValue", default)]
     pub stock_value: f64,
     #[serde(rename = "productCount", default)]
@@ -1245,7 +1252,13 @@ mod tests {
         assert_eq!(alert.severity, None);
         let dashboard: Dashboard = serde_json::from_str(r#"{"productCount":12}"#).unwrap();
         assert_eq!(dashboard.product_count, 12);
+        assert_eq!(dashboard.today_revenue, None);
         assert_eq!(dashboard.currency(), "MAD");
+        for field in ["todayRevenue", "today_revenue", "salesToday"] {
+            let json = format!(r#"{{"{field}":42.5}}"#);
+            let dashboard: Dashboard = serde_json::from_str(&json).unwrap();
+            assert_eq!(dashboard.today_revenue, Some(42.5));
+        }
     }
 }
 
