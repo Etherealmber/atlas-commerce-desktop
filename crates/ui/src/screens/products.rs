@@ -1011,50 +1011,57 @@ fn catalog_table(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produ
                 }
                 ui.end_row();
                 for product in products {
-                    ui.push_id(("catalog-table-product", product.id), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&product.name).strong().color(palette.text),
-                            )
+                    ui.add_sized(
+                        [125.0, 36.0],
+                        egui::Label::new(RichText::new(&product.name).strong().color(palette.text))
                             .truncate(),
-                        );
-                        ui.label(
+                    );
+                    ui.add_sized(
+                        [86.0, 36.0],
+                        egui::Label::new(
                             product
                                 .sku
                                 .as_deref()
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or("—"),
-                        );
-                        ui.label(
+                        )
+                        .truncate(),
+                    );
+                    ui.add_sized(
+                        [84.0, 36.0],
+                        egui::Label::new(
                             product
                                 .category
                                 .as_deref()
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or("—"),
+                        )
+                        .truncate(),
+                    );
+                    if can_view_money {
+                        ui.label(atlas_core::format::money(product.price, &currency));
+                    }
+                    if can_view_cost {
+                        ui.label(
+                            product
+                                .cost
+                                .filter(|value| value.is_finite())
+                                .map(|value| atlas_core::format::money(value, &currency))
+                                .unwrap_or_else(|| "—".into()),
                         );
-                        if can_view_money {
-                            ui.label(atlas_core::format::money(product.price, &currency));
-                        }
-                        if can_view_cost {
-                            ui.label(
-                                product
-                                    .cost
-                                    .filter(|value| value.is_finite())
-                                    .map(|value| atlas_core::format::money(value, &currency))
-                                    .unwrap_or_else(|| "—".into()),
-                            );
-                        }
-                        stock_pill(ui, app.locale, palette, product);
-                        pill(
-                            ui,
-                            if product.is_active == 0 {
-                                "Inactif"
-                            } else {
-                                "Actif"
-                            },
-                            palette.surface_hover,
-                            palette.secondary,
-                        );
+                    }
+                    stock_pill(ui, app.locale, palette, product);
+                    pill(
+                        ui,
+                        if product.is_active == 0 {
+                            "Inactif"
+                        } else {
+                            "Actif"
+                        },
+                        palette.surface_hover,
+                        palette.secondary,
+                    );
+                    ui.push_id(("catalog-table-actions", product.id), |ui| {
                         ui.vertical(|ui| {
                             ui.set_max_width(430.0);
                             ui.horizontal_wrapped(|ui| {
