@@ -486,7 +486,14 @@ fn metric_cards(
                 .unwrap_or_else(|| "—".into()),
             false,
         ),
-        (Icon::TrendingUp, "PROFIT PÉRIODE".into(), "—".into(), false),
+        (
+            Icon::TrendingUp,
+            "PROFIT PÉRIODE".into(),
+            period_profit(points)
+                .map(|value| money(value, currency))
+                .unwrap_or_else(|| "—".into()),
+            false,
+        ),
     ];
     render_metric_cards(ui, palette, &finance);
 }
