@@ -429,6 +429,8 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         .ctx()
         .data(|data| data.get_temp::<CatalogFilters>(filters_id))
         .unwrap_or_default();
+    let previous_filters = filters.clone();
+    let previous_query = app.product_search.clone();
     let filtered = filtered_products(&products, &app.product_search, &filters);
     if app.products.data.is_some() {
         catalog_metrics(ui, palette, &products, filtered.len());
@@ -437,7 +439,25 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
     draw_search(app, ui, palette, &products, &mut filters);
     ui.ctx()
         .data_mut(|data| data.insert_temp(filters_id, filters.clone()));
+    if filters != previous_filters || app.product_search != previous_query {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new("products-page-index"), 0_usize));
+    }
+    // An explicit server search may have replaced the cached list. Clearing
+    // the field must reload the catalogue rather than leave a stale subset.
+    if !previous_query.is_empty() && app.product_search.is_empty() {
+        app.load_products();
+    }
     ui.add_space(10.0);
+    if app.products.loading && app.products.data.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Actualisation des produits…").color(palette.secondary));
+        });
+    }
+    if products.len() >= 300 {
+        ui.label(RichText::new("300 produits chargés au maximum. Recherchez une référence pour affiner les résultats.").color(palette.secondary).size(12.0));
+    }
 
     if let Some(error) = app.products.error.clone() {
         error_banner(ui, &error, palette);
@@ -453,7 +473,7 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             t!(app.locale, "Create your first product to get started."),
             palette,
         );
-    } else {
+    } else if !app.products.loading {
         // Recompute after editing filters in the same frame.
         let filtered = filtered_products(&products, &app.product_search, &filters);
         product_list(app, ui, palette, &filtered);
@@ -619,7 +639,7 @@ pub(crate) fn product_search_id() -> egui::Id {
     egui::Id::new("product-search")
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct CatalogFilters {
     category: String,
     stock: StockFilter,
@@ -826,15 +846,30 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
                 .color(palette.secondary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
+            let next = ui
                 .add_enabled(page + 1 < pages, egui::Button::new("›"))
-                .clicked()
-            {
-                page += 1;
-            }
+                .on_hover_text("Page suivante");
             ui.label(format!("{} / {}", page + 1, pages));
-            if ui.add_enabled(page > 0, egui::Button::new("‹")).clicked() {
-                page -= 1;
+            let previous = ui
+                .add_enabled(page > 0, egui::Button::new("‹"))
+                .on_hover_text("Page précédente");
+            let focused = next.has_focus() || previous.has_focus();
+            let (left, right, home, end) = ui.input(|input| {
+                (
+                    input.key_pressed(egui::Key::ArrowLeft),
+                    input.key_pressed(egui::Key::ArrowRight),
+                    input.key_pressed(egui::Key::Home),
+                    input.key_pressed(egui::Key::End),
+                )
+            });
+            if focused && home {
+                page = 0;
+            } else if focused && end {
+                page = pages - 1;
+            } else if previous.clicked() || (focused && left) {
+                page = page.saturating_sub(1);
+            } else if next.clicked() || (focused && right) {
+                page = (page + 1).min(pages - 1);
             }
         });
     });
@@ -847,6 +882,10 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
             "Essayez une autre recherche ou ajoutez un produit.",
             palette,
         );
+        if !app.product_search.is_empty() && secondary_button(ui, "Effacer la recherche", palette) {
+            app.product_search.clear();
+            app.load_products();
+        }
         if app.role_policy().can_edit_prices()
             && primary_button(ui, "Ajouter un produit", palette, true)
         {
@@ -854,66 +893,68 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
         }
     }
     for product in products.iter().skip(page * 20).take(20) {
-        card(palette).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let wide = ui.available_width() >= 1120.0;
-            ui.horizontal(|ui| {
-                let source = product.image_url.as_deref().unwrap_or("");
-                let visible = ui.is_rect_visible(egui::Rect::from_min_size(
-                    ui.next_widget_position(),
-                    vec2(36.0, 36.0),
-                ));
-                let image = if visible && !source.is_empty() {
-                    app.client
-                        .as_ref()
-                        .and_then(|client| app.product_images.get(source, client, &app.runner))
-                } else {
-                    None
-                };
-                if let Some(uri) = image {
-                    ui.add(egui::Image::new(uri).fit_to_exact_size(vec2(36.0, 36.0)));
-                } else {
-                    icon(ui, Icon::Package, palette.accent, 20.0);
-                }
-                let identity_width = if wide {
-                    (ui.available_width() - 780.0).max(120.0)
-                } else {
-                    ui.available_width().max(40.0)
-                };
-                ui.allocate_ui_with_layout(
-                    vec2(identity_width, 40.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&product.name)
-                                    .color(palette.text)
-                                    .strong()
-                                    .size(14.0),
-                            )
-                            .truncate(),
-                        );
-                        let subtitle = product.subtitle();
-                        if !subtitle.is_empty() {
+        ui.push_id(("catalog-product", product.id), |ui| {
+            card(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let wide = ui.available_width() >= 1120.0;
+                ui.horizontal(|ui| {
+                    let source = product.image_url.as_deref().unwrap_or("");
+                    let visible = ui.is_rect_visible(egui::Rect::from_min_size(
+                        ui.next_widget_position(),
+                        vec2(36.0, 36.0),
+                    ));
+                    let image = if visible && !source.is_empty() {
+                        app.client
+                            .as_ref()
+                            .and_then(|client| app.product_images.get(source, client, &app.runner))
+                    } else {
+                        None
+                    };
+                    if let Some(uri) = image {
+                        ui.add(egui::Image::new(uri).fit_to_exact_size(vec2(36.0, 36.0)));
+                    } else {
+                        icon(ui, Icon::Package, palette.accent, 20.0);
+                    }
+                    let identity_width = if wide {
+                        (ui.available_width() - 780.0).max(120.0)
+                    } else {
+                        ui.available_width().max(40.0)
+                    };
+                    ui.allocate_ui_with_layout(
+                        vec2(identity_width, 40.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(subtitle).color(palette.dim).size(12.0),
+                                    RichText::new(&product.name)
+                                        .color(palette.text)
+                                        .strong()
+                                        .size(14.0),
                                 )
                                 .truncate(),
                             );
-                        }
-                    },
-                );
-                if wide {
-                    product_actions(app, ui, palette, product);
+                            let subtitle = product.subtitle();
+                            if !subtitle.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(subtitle).color(palette.dim).size(12.0),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        },
+                    );
+                    if wide {
+                        product_actions(app, ui, palette, product);
+                    }
+                });
+                if !wide {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| product_actions(app, ui, palette, product));
                 }
             });
-            if !wide {
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| product_actions(app, ui, palette, product));
-            }
+            ui.add_space(8.0);
         });
-        ui.add_space(8.0);
     }
 }
 
