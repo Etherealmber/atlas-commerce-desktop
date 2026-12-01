@@ -421,52 +421,51 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         draw_history_page(app, ui, palette);
         return;
     }
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        page_title(ui, t!(app.locale, "Products"), palette);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if app.role_policy().can_edit_prices()
-                && primary_button(ui, t!(app.locale, "New product"), palette, true)
-            {
-                app.product_editor = Some(ProductEditor::new());
-            }
-            if secondary_button(ui, t!(app.locale, "Refresh"), palette) {
-                app.load_products();
-            }
+    // The catalogue endpoint is capped at 300 records; these metrics describe
+    // the loaded response rather than inventing a server-wide total.
+    let products = app.products.data.clone().unwrap_or_default();
+    let filters_id = egui::Id::new("product-catalog-filters");
+    let mut filters = ui
+        .ctx()
+        .data(|data| data.get_temp::<CatalogFilters>(filters_id))
+        .unwrap_or_default();
+    let previous_filters = filters.clone();
+    let previous_query = app.product_search.clone();
+    let filtered = filtered_products(&products, &app.product_search, &filters);
+    if app.products.data.is_some() {
+        catalog_metrics(ui, palette, &products, filtered.len());
+        ui.add_space(12.0);
+    }
+    draw_search(app, ui, palette, &products, &mut filters);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(filters_id, filters.clone()));
+    if filters != previous_filters || app.product_search != previous_query {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new("products-page-index"), 0_usize));
+    }
+    // An explicit server search may have replaced the cached list. Clearing
+    // the field must reload the catalogue rather than leave a stale subset.
+    if !previous_query.is_empty() && app.product_search.is_empty() {
+        app.load_products();
+    }
+    ui.add_space(10.0);
+    if app.products.loading && app.products.data.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Actualisation des produits…").color(palette.secondary));
         });
-    });
-    ui.add_space(12.0);
-
-    // Keep these tools available on demand, without embedding separate
-    // scanner and report blocks above the catalogue.
-    ui.horizontal_wrapped(|ui| {
-        if secondary_button(ui, t!(app.locale, "Scan barcode"), palette) {
-            app.product_scanner_open = true;
-        }
-        if app.role_policy().can_view_reports()
-            && secondary_button(ui, t!(app.locale, "Stock valuation report"), palette)
-        {
-            app.load_stock_report();
-        }
-    });
-    ui.add_space(10.0);
-
-    draw_search(app, ui, palette);
-    ui.add_space(10.0);
+    }
+    if products.len() >= 300 {
+        ui.label(RichText::new("300 produits chargés au maximum. Recherchez une référence pour affiner les résultats.").color(palette.secondary).size(12.0));
+    }
 
     if let Some(error) = app.products.error.clone() {
         error_banner(ui, &error, palette);
         ui.add_space(10.0);
     }
-
     if app.products.loading && app.products.data.is_none() {
-        super::list_skeleton(ui, palette, app.locale, app.settings.reduced_motion);
-    } else if app
-        .products
-        .data
-        .as_ref()
-        .is_none_or(|items| items.is_empty())
-    {
+        widgets::product_list_skeleton(ui, palette, app.settings.reduced_motion);
+    } else if app.products.data.is_none() {
         empty_state(
             ui,
             Icon::Package,
@@ -474,8 +473,10 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             t!(app.locale, "Create your first product to get started."),
             palette,
         );
-    } else {
-        product_list(app, ui, palette);
+    } else if !app.products.loading {
+        // Recompute after editing filters in the same frame.
+        let filtered = filtered_products(&products, &app.product_search, &filters);
+        product_list(app, ui, palette, &filtered);
     }
 }
 
@@ -595,7 +596,7 @@ fn draw_stock_report(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             if before != app.stock_report_location {
                 app.load_stock_report();
             }
-            if secondary_button(ui, t!(app.locale, "Refresh"), palette) {
+            if crate::buttons::refresh_button(ui, t!(app.locale, "Refresh"), palette) {
                 app.load_stock_report();
             }
             let printable = !app.stock_report.loading && app.stock_report.error.is_none() && app.stock_report.data.is_some() && app.report_job.is_none();
@@ -638,98 +639,460 @@ pub(crate) fn product_search_id() -> egui::Id {
     egui::Id::new("product-search")
 }
 
-fn draw_search(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
-    card(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            icon(ui, Icon::Search, palette.secondary, 18.0);
-            let field_width = (ui.available_width() - 130.0).max(40.0);
-            let response = ui.add_sized(
-                [field_width, crate::theme::TARGET_MIN_HEIGHT],
-                egui::TextEdit::singleline(&mut app.product_search)
-                    .id(product_search_id())
-                    .hint_text(t!(app.locale, "Search by name, SKU or barcode"))
-                    .margin(egui::Margin::symmetric(14, 8))
-                    .clip_text(true),
-            );
-            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                app.load_products();
-            }
-            if secondary_button(ui, t!(app.locale, "Search"), palette) {
-                app.load_products();
-            }
-        });
-    });
+#[derive(Clone, Default, PartialEq, Eq)]
+struct CatalogFilters {
+    category: String,
+    stock: StockFilter,
 }
 
-fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
-    let products = app.products.data.clone().unwrap_or_default();
-    for product in products {
-        card(palette).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let wide = ui.available_width() >= 1120.0;
-            ui.horizontal_centered(|ui| {
-                let source = product.image_url.as_deref().unwrap_or("");
-                let visible = ui.is_rect_visible(egui::Rect::from_min_size(
-                    ui.next_widget_position(),
-                    vec2(36.0, 36.0),
-                ));
-                let image = if visible && !source.is_empty() {
-                    app.client
-                        .as_ref()
-                        .and_then(|client| app.product_images.get(source, client, &app.runner))
-                } else {
-                    None
-                };
-                if let Some(uri) = image {
-                    ui.add(egui::Image::new(uri).fit_to_exact_size(vec2(36.0, 36.0)));
-                } else {
-                    icon(ui, Icon::Package, palette.accent, 20.0);
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StockFilter {
+    #[default]
+    All,
+    Ok,
+    Low,
+    Out,
+}
+
+fn filtered_products(products: &[Product], query: &str, filters: &CatalogFilters) -> Vec<Product> {
+    let query = query.trim().to_lowercase();
+    products
+        .iter()
+        .filter(|product| {
+            let matches_text = query.is_empty()
+                || [
+                    &product.name,
+                    product.sku.as_ref().unwrap_or(&product.name),
+                    product.barcode.as_ref().unwrap_or(&product.name),
+                ]
+                .iter()
+                .any(|value| value.to_lowercase().contains(&query));
+            let matches_category = filters.category.is_empty()
+                || product.category.as_deref() == Some(filters.category.as_str());
+            let matches_stock = match filters.stock {
+                StockFilter::All => true,
+                StockFilter::Ok => {
+                    product.tracks_inventory() && product.stock > product.threshold()
                 }
-                let identity_width = if wide {
-                    (ui.available_width() - 780.0).max(120.0)
-                } else {
-                    ui.available_width().max(40.0)
-                };
-                ui.allocate_ui_with_layout(
-                    vec2(identity_width, 40.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&product.name)
-                                    .color(palette.text)
-                                    .strong()
-                                    .size(14.0),
-                            )
-                            .truncate(),
-                        );
-                        let subtitle = product.subtitle();
-                        if !subtitle.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(subtitle).color(palette.dim).size(12.0),
-                                )
-                                .truncate(),
-                            );
-                        }
-                    },
-                );
-                if wide {
-                    product_actions(app, ui, palette, &product);
+                StockFilter::Low => {
+                    product.tracks_inventory()
+                        && product.stock > 0.0
+                        && product.stock <= product.threshold()
                 }
-            });
-            if !wide {
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| product_actions(app, ui, palette, &product));
+                StockFilter::Out => product.tracks_inventory() && product.stock <= 0.0,
+            };
+            matches_text && matches_category && matches_stock
+        })
+        .cloned()
+        .collect()
+}
+
+fn catalog_metrics(ui: &mut egui::Ui, palette: &Palette, products: &[Product], shown: usize) {
+    let tracked = products.iter().filter(|p| p.tracks_inventory());
+    let metrics = [
+        ("PRODUITS", products.len(), "catalogue chargé"),
+        ("AFFICHÉS", shown, "filtre actuel"),
+        (
+            "SKU / CB",
+            products
+                .iter()
+                .filter(|p| {
+                    p.sku.as_deref().is_some_and(|s| !s.is_empty())
+                        || p.barcode.as_deref().is_some_and(|s| !s.is_empty())
+                })
+                .count(),
+            "références",
+        ),
+        (
+            "OK",
+            tracked.clone().filter(|p| p.stock > p.threshold()).count(),
+            "au-dessus du seuil",
+        ),
+        (
+            "STOCK BAS",
+            tracked
+                .clone()
+                .filter(|p| p.stock > 0.0 && p.stock <= p.threshold())
+                .count(),
+            "≤ seuil",
+        ),
+        (
+            "RUPTURE",
+            tracked.filter(|p| p.stock <= 0.0).count(),
+            "quantité nulle",
+        ),
+    ];
+    let cols = ((ui.available_width() + 12.0) / 160.0)
+        .floor()
+        .clamp(1.0, 6.0) as usize;
+    for row in metrics.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (column, (label, value, hint)) in columns.iter_mut().zip(row) {
+                let width = (column.available_width() - 34.0).max(1.0);
+                card(palette).show(column, |ui| {
+                    ui.set_width(width);
+                    ui.label(
+                        RichText::new(*label)
+                            .font(crate::fonts::semibold(11.0))
+                            .color(palette.secondary),
+                    );
+                    ui.label(
+                        RichText::new(value.to_string())
+                            .font(crate::fonts::bold(24.0))
+                            .color(palette.text),
+                    );
+                    ui.label(RichText::new(*hint).size(11.0).color(palette.secondary));
+                });
             }
         });
         ui.add_space(8.0);
     }
 }
 
-fn product_actions(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, product: &Product) {
-    if app.role_policy().show_prices() {
+fn draw_search(
+    app: &mut AtlasApp,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    products: &[Product],
+    filters: &mut CatalogFilters,
+) {
+    let mut categories: Vec<_> = products
+        .iter()
+        .filter_map(|p| p.category.as_deref())
+        .filter(|c| !c.is_empty())
+        .collect();
+    categories.sort_unstable();
+    categories.dedup();
+    card(palette).show(ui, |ui| {
+        ui.set_width((ui.available_width() - 34.0).max(1.0));
+        ui.horizontal_wrapped(|ui| {
+            icon(ui, Icon::Search, palette.secondary, 18.0);
+            let width = (ui.available_width() - 400.0).max(130.0);
+            let response = ui.add_sized(
+                [width, 40.0],
+                egui::TextEdit::singleline(&mut app.product_search)
+                    .id(product_search_id())
+                    .hint_text("Nom, référence ou code-barres…")
+                    .margin(egui::Margin::symmetric(14, 8))
+                    .clip_text(true),
+            );
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                app.load_products();
+            }
+            egui::ComboBox::from_id_salt("product-category-filter")
+                .width(150.0)
+                .selected_text(if filters.category.is_empty() {
+                    "Toutes catégories"
+                } else {
+                    &filters.category
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut filters.category, String::new(), "Toutes catégories");
+                    for category in &categories {
+                        ui.selectable_value(
+                            &mut filters.category,
+                            (*category).to_owned(),
+                            *category,
+                        );
+                    }
+                });
+            egui::ComboBox::from_id_salt("product-stock-filter")
+                .width(145.0)
+                .selected_text(match filters.stock {
+                    StockFilter::All => "Tous les niveaux",
+                    StockFilter::Ok => "En stock",
+                    StockFilter::Low => "Stock bas",
+                    StockFilter::Out => "Rupture",
+                })
+                .show_ui(ui, |ui| {
+                    for (value, label) in [
+                        (StockFilter::All, "Tous les niveaux"),
+                        (StockFilter::Ok, "En stock"),
+                        (StockFilter::Low, "Stock bas"),
+                        (StockFilter::Out, "Rupture"),
+                    ] {
+                        ui.selectable_value(&mut filters.stock, value, label);
+                    }
+                });
+            if secondary_button(ui, t!(app.locale, "Search"), palette) {
+                app.load_products();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(ui, t!(app.locale, "Scan barcode"), palette) {
+                app.product_scanner_open = true;
+            }
+            if app.role_policy().can_view_reports()
+                && secondary_button(ui, t!(app.locale, "Stock valuation report"), palette)
+            {
+                app.load_stock_report();
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            for (title, help) in [
+                ("OK", "au-dessus du seuil"),
+                ("BAS", "≤ seuil"),
+                ("RUPTURE", "quantité nulle"),
+            ] {
+                pill(ui, title, palette.surface_hover, palette.secondary);
+                ui.label(RichText::new(help).color(palette.secondary).size(12.0));
+            }
+        });
+    });
+}
+
+fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, products: &[Product]) {
+    let page_id = egui::Id::new("products-page-index");
+    let pages = products.len().div_ceil(20).max(1);
+    let mut page = ui
+        .ctx()
+        .data(|data| data.get_temp::<usize>(page_id))
+        .unwrap_or(0)
+        .min(pages - 1);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("{} éléments · 20 par page", products.len()))
+                .color(palette.secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let next = ui
+                .add_enabled(page + 1 < pages, egui::Button::new("›"))
+                .on_hover_text("Page suivante");
+            ui.label(format!("{} / {}", page + 1, pages));
+            let previous = ui
+                .add_enabled(page > 0, egui::Button::new("‹"))
+                .on_hover_text("Page précédente");
+            let focused = next.has_focus() || previous.has_focus();
+            let (left, right, home, end) = ui.input(|input| {
+                (
+                    input.key_pressed(egui::Key::ArrowLeft),
+                    input.key_pressed(egui::Key::ArrowRight),
+                    input.key_pressed(egui::Key::Home),
+                    input.key_pressed(egui::Key::End),
+                )
+            });
+            if focused && home {
+                page = 0;
+            } else if focused && end {
+                page = pages - 1;
+            } else if previous.clicked() || (focused && left) {
+                page = page.saturating_sub(1);
+            } else if next.clicked() || (focused && right) {
+                page = (page + 1).min(pages - 1);
+            }
+        });
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(page_id, page));
+    if products.is_empty() {
+        empty_state(
+            ui,
+            Icon::Package,
+            "Aucun produit",
+            "Essayez une autre recherche ou ajoutez un produit.",
+            palette,
+        );
+        if !app.product_search.is_empty() && secondary_button(ui, "Effacer la recherche", palette) {
+            app.product_search.clear();
+            app.load_products();
+        }
+        if app.role_policy().can_edit_prices()
+            && primary_button(ui, "Ajouter un produit", palette, true)
+        {
+            app.product_editor = Some(ProductEditor::new());
+        }
+    }
+    let paged: Vec<_> = products.iter().skip(page * 20).take(20).collect();
+    if !paged.is_empty() && ui.available_width() >= 1000.0 {
+        catalog_table(app, ui, palette, &paged);
+        return;
+    }
+    for product in paged {
+        ui.push_id(("catalog-product", product.id), |ui| {
+            card(palette).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let wide = ui.available_width() >= 1120.0;
+                ui.horizontal(|ui| {
+                    let source = product.image_url.as_deref().unwrap_or("");
+                    let visible = ui.is_rect_visible(egui::Rect::from_min_size(
+                        ui.next_widget_position(),
+                        vec2(36.0, 36.0),
+                    ));
+                    let image = if visible && !source.is_empty() {
+                        app.client
+                            .as_ref()
+                            .and_then(|client| app.product_images.get(source, client, &app.runner))
+                    } else {
+                        None
+                    };
+                    if let Some(uri) = image {
+                        ui.add(egui::Image::new(uri).fit_to_exact_size(vec2(36.0, 36.0)));
+                    } else {
+                        icon(ui, Icon::Package, palette.accent, 20.0);
+                    }
+                    let identity_width = if wide {
+                        (ui.available_width() - 780.0).max(120.0)
+                    } else {
+                        ui.available_width().max(40.0)
+                    };
+                    ui.allocate_ui_with_layout(
+                        vec2(identity_width, 40.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&product.name)
+                                        .color(palette.text)
+                                        .strong()
+                                        .size(14.0),
+                                )
+                                .truncate(),
+                            );
+                            let subtitle = product.subtitle();
+                            if !subtitle.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(subtitle).color(palette.dim).size(12.0),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        },
+                    );
+                    if wide {
+                        product_actions(app, ui, palette, product, true);
+                    }
+                });
+                if !wide {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| product_actions(app, ui, palette, product, true));
+                }
+            });
+            ui.add_space(8.0);
+        });
+    }
+}
+
+/// Desktop list view, preserving the same role checks and mutation handlers as
+/// the narrow cards. Missing cost remains unknown, never a fabricated zero.
+fn catalog_table(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, products: &[&Product]) {
+    let can_view_money = app.role_policy().show_prices();
+    let can_view_cost = app.role_policy().can_delete_products();
+    let currency = app
+        .dashboard
+        .data
+        .as_ref()
+        .map(|data| data.currency())
+        .unwrap_or("MAD")
+        .to_owned();
+    card(palette).show(ui, |ui| {
+        ui.set_width((ui.available_width() - 34.0).max(1.0));
+        egui::Grid::new("product-catalog-table")
+            .spacing(vec2(12.0, 12.0))
+            .striped(true)
+            .show(ui, |ui| {
+                for title in ["NOM", "RÉFÉRENCE", "CATÉGORIE"] {
+                    ui.label(
+                        RichText::new(title)
+                            .font(crate::fonts::bold(10.9))
+                            .color(palette.secondary),
+                    );
+                }
+                if can_view_money {
+                    ui.label(
+                        RichText::new("PRIX")
+                            .font(crate::fonts::bold(10.9))
+                            .color(palette.secondary),
+                    );
+                }
+                if can_view_cost {
+                    ui.label(
+                        RichText::new("COÛT")
+                            .font(crate::fonts::bold(10.9))
+                            .color(palette.secondary),
+                    );
+                }
+                for title in ["STOCK", "STATUT", "ACTIONS"] {
+                    ui.label(
+                        RichText::new(title)
+                            .font(crate::fonts::bold(10.9))
+                            .color(palette.secondary),
+                    );
+                }
+                ui.end_row();
+                for product in products {
+                    ui.add_sized(
+                        [125.0, 36.0],
+                        egui::Label::new(RichText::new(&product.name).strong().color(palette.text))
+                            .truncate(),
+                    );
+                    ui.add_sized(
+                        [86.0, 36.0],
+                        egui::Label::new(
+                            product
+                                .sku
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("—"),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_sized(
+                        [84.0, 36.0],
+                        egui::Label::new(
+                            product
+                                .category
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("—"),
+                        )
+                        .truncate(),
+                    );
+                    if can_view_money {
+                        ui.label(atlas_core::format::money(product.price, &currency));
+                    }
+                    if can_view_cost {
+                        ui.label(
+                            product
+                                .cost
+                                .filter(|value| value.is_finite())
+                                .map(|value| atlas_core::format::money(value, &currency))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                    }
+                    stock_pill(ui, app.locale, palette, product);
+                    pill(
+                        ui,
+                        if product.is_active == 0 {
+                            "Inactif"
+                        } else {
+                            "Actif"
+                        },
+                        palette.surface_hover,
+                        palette.secondary,
+                    );
+                    ui.push_id(("catalog-table-actions", product.id), |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(430.0);
+                            ui.horizontal_wrapped(|ui| {
+                                product_actions(app, ui, palette, product, false)
+                            });
+                        });
+                    });
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn product_actions(
+    app: &mut AtlasApp,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    product: &Product,
+    show_summary: bool,
+) {
+    if show_summary && app.role_policy().show_prices() {
         let currency = app
             .dashboard
             .data
@@ -743,7 +1106,9 @@ fn product_actions(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, pro
                 .size(13.5),
         );
     }
-    stock_pill(ui, app.locale, palette, product);
+    if show_summary {
+        stock_pill(ui, app.locale, palette, product);
+    }
     if product.tracks_inventory()
         && app.role_policy().can_manage_stock()
         && secondary_button(ui, t!(app.locale, "Adjust stock"), palette)
@@ -927,7 +1292,9 @@ fn draw_history_page(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         if secondary_button(ui, t!(app.locale, "Back to products"), palette) {
             app.stock_history = None;
         }
-        if app.stock_history.is_some() && secondary_button(ui, t!(app.locale, "Refresh"), palette) {
+        if app.stock_history.is_some()
+            && crate::buttons::refresh_button(ui, t!(app.locale, "Refresh"), palette)
+        {
             load_history(app);
         }
     });
@@ -1265,7 +1632,7 @@ fn draw_images(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             }
         });
     }
-    if secondary_button(ui, t!(locale, "Refresh"), palette) {
+    if crate::buttons::refresh_button(ui, t!(locale, "Refresh"), palette) {
         load_images(app);
     }
 }
@@ -1384,7 +1751,7 @@ fn draw_variants(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             }
         });
     }
-    if secondary_button(ui, t!(locale, "Refresh"), palette) {
+    if crate::buttons::refresh_button(ui, t!(locale, "Refresh"), palette) {
         load_variants(app);
     }
     let Some(editor) = app.product_editor.as_mut() else {
@@ -2226,5 +2593,55 @@ mod product_editor_tests {
         }
         editor.price = "1,5".into();
         assert_eq!(editor.parse().unwrap().price, 1.5);
+    }
+}
+
+#[cfg(test)]
+mod catalog_filter_tests {
+    use super::{CatalogFilters, Product, StockFilter, filtered_products};
+
+    #[test]
+    fn filters_distinguish_low_out_and_untracked_and_search_sku() {
+        let products = vec![
+            Product {
+                name: "Marbre".into(),
+                sku: Some("SKU-42".into()),
+                category: Some("Pierre".into()),
+                stock: 2.0,
+                low_stock_threshold: Some(3.0),
+                track_inventory: 1,
+                ..Default::default()
+            },
+            Product {
+                name: "Granite".into(),
+                category: Some("Pierre".into()),
+                stock: 0.0,
+                track_inventory: 1,
+                ..Default::default()
+            },
+            Product {
+                name: "Service".into(),
+                stock: 0.0,
+                track_inventory: 0,
+                ..Default::default()
+            },
+        ];
+        let filters = CatalogFilters {
+            category: "Pierre".into(),
+            stock: StockFilter::Low,
+        };
+        assert_eq!(filtered_products(&products, "sku-42", &filters).len(), 1);
+        let filters = CatalogFilters {
+            category: String::new(),
+            stock: StockFilter::Out,
+        };
+        assert_eq!(
+            filtered_products(&products, "", &filters)[0].name,
+            "Granite"
+        );
+        assert_eq!(
+            filtered_products(&products, "", &CatalogFilters::default()).len(),
+            3
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! Tableau de bord: key figures, unpaid sales, the monthly mini chart and
 //! the most recent invoices.
 
+use chrono::{Datelike, NaiveDate};
 use egui::{RichText, Sense, vec2};
 
 use atlas_api::models::{Dashboard, MonthlyPoint, UnpaidSummary};
@@ -9,11 +10,11 @@ use atlas_core::format::{money, number, short_date};
 use crate::icons::Icon;
 use crate::state::AtlasApp;
 use crate::theme::Palette;
-use crate::widgets::{card, icon, page_title, pill, primary_button};
+use crate::widgets::{card, icon, pill};
 use crate::{t, widgets};
 
 pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
-    let width = ui.available_width().min(1040.0);
+    let width = (ui.available_width() - 32.0).clamp(1.0, 1132.0);
     let margin = ((ui.available_width() - width) / 2.0).max(0.0);
     ui.horizontal_top(|ui| {
         ui.add_space(margin);
@@ -24,21 +25,38 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
     });
 }
 
+fn french_date(date: NaiveDate) -> String {
+    let weekdays = [
+        "LUNDI", "MARDI", "MERCREDI", "JEUDI", "VENDREDI", "SAMEDI", "DIMANCHE",
+    ];
+    let months = [
+        "JANVIER",
+        "FÉVRIER",
+        "MARS",
+        "AVRIL",
+        "MAI",
+        "JUIN",
+        "JUILLET",
+        "AOÛT",
+        "SEPTEMBRE",
+        "OCTOBRE",
+        "NOVEMBRE",
+        "DÉCEMBRE",
+    ];
+    format!(
+        "{} {} {} · UTC",
+        weekdays[date.weekday().num_days_from_monday() as usize],
+        date.day(),
+        months[date.month0() as usize]
+    )
+}
+
 fn draw_dashboard(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        page_title(ui, t!(app.locale, "Dashboard"), palette);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if primary_button(
-                ui,
-                t!(app.locale, "Refresh"),
-                palette,
-                !app.dashboard.loading,
-            ) {
-                app.load_dashboard();
-            }
-        });
-    });
+    let period_id = egui::Id::new("dashboard-period-months");
+    let mut months = ui
+        .ctx()
+        .data(|data| data.get_temp::<usize>(period_id))
+        .unwrap_or(6);
     let name = app
         .session
         .as_ref()
@@ -50,20 +68,66 @@ fn draw_dashboard(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             }
         })
         .unwrap_or("");
-    if !name.is_empty() {
-        ui.label(
-            RichText::new(format!("{}, {name}.", t!(app.locale, "Hello")))
-                .color(palette.text)
-                .size(20.0)
-                .strong(),
-        );
-        ui.label(
-            RichText::new(t!(app.locale, "Your workspace at a glance."))
-                .color(palette.secondary)
-                .size(13.0),
-        );
-    }
-    ui.add_space(12.0);
+    ui.label(
+        RichText::new(french_date(chrono::Utc::now().date_naive()))
+            .font(crate::fonts::bold(11.2))
+            .color(palette.secondary),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.vertical(|ui| {
+            ui.set_min_width((ui.available_width() * 0.48).min(460.0));
+            ui.label(
+                RichText::new(format!("Bonjour, {name}."))
+                    .font(crate::fonts::bold(20.0))
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Surface de vente synchronisée — voici ce qui mérite votre attention.",
+                )
+                .size(15.2)
+                .color(palette.secondary),
+            );
+        });
+        // The current endpoint returns monthly buckets only; expose only
+        // periods that can actually be computed from that response.
+        egui::Frame::NONE
+            .fill(palette.surface)
+            .stroke(egui::Stroke::new(1.0, palette.outline))
+            .corner_radius(999.0)
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (count, label) in [(1, "1m"), (6, "6m"), (12, "1a"), (24, "2a")] {
+                        let selected = months == count;
+                        let button = egui::Button::new(
+                            RichText::new(label).font(crate::fonts::bold(12.5)).color(
+                                if selected {
+                                    palette.on_accent
+                                } else {
+                                    palette.secondary
+                                },
+                            ),
+                        )
+                        .fill(if selected {
+                            palette.accent
+                        } else {
+                            palette.surface
+                        })
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(999.0)
+                        .min_size(vec2(40.0, 31.0));
+                        if ui.add(button).clicked() {
+                            months = count;
+                        }
+                    }
+                });
+            });
+    });
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(period_id, months));
+    ui.add_space(16.0);
 
     if let Some(error) = app.dashboard.error.clone() {
         widgets::error_banner(ui, &error, palette);
@@ -71,7 +135,14 @@ fn draw_dashboard(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
     }
 
     if app.dashboard.loading && app.dashboard.data.is_none() {
-        super::list_skeleton(ui, palette, app.locale, app.settings.reduced_motion);
+        let time = ui.input(|input| input.time);
+        widgets::draw_page_skeleton(
+            ui,
+            palette,
+            widgets::PageSkeleton::Dashboard,
+            time,
+            app.settings.reduced_motion,
+        );
         return;
     }
 
@@ -86,7 +157,8 @@ fn draw_dashboard(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         return;
     };
 
-    metric_cards(app, ui, palette, &data);
+    let points = recent_months(&data.monthly_series, months);
+    metric_cards(app, ui, palette, &data, points);
     ui.add_space(14.0);
 
     if data.operational_only {
@@ -94,30 +166,8 @@ fn draw_dashboard(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         return;
     }
 
-    // The server sends monthly buckets, not daily data. Filter the cached
-    // response locally: changing the period does not issue another request.
-    let period_id = egui::Id::new("dashboard-period-months");
-    let mut months = ui
-        .ctx()
-        .data(|data| data.get_temp::<usize>(period_id))
-        .unwrap_or(6);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(t!(app.locale, "Period")).color(palette.secondary));
-        egui::ComboBox::from_id_salt("dashboard-period-picker")
-            .selected_text(format!("{} {}", months, t!(app.locale, "months")))
-            .show_ui(ui, |ui| {
-                for count in [3, 6, 12, 24, 36] {
-                    ui.selectable_value(
-                        &mut months,
-                        count,
-                        format!("{} {}", count, t!(app.locale, "months")),
-                    );
-                }
-            });
-    });
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(period_id, months));
-    let points = recent_months(&data.monthly_series, months);
+    // The server sends monthly buckets, not daily data. The selection
+    // filters the cached response and never pretends to provide daily totals.
     let charts = [
         Chart {
             title: t!(app.locale, "Cash flow"),
@@ -162,8 +212,19 @@ fn draw_dashboard(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             second: |_| None,
         },
     ];
-    for chart in &charts {
-        chart_card(ui, palette, points, chart);
+    for row in charts.chunks(2) {
+        if ui.available_width() >= 650.0 {
+            ui.columns(2, |columns| {
+                for (column, chart) in columns.iter_mut().zip(row) {
+                    chart_card(column, palette, points, chart);
+                }
+            });
+        } else {
+            for chart in row {
+                chart_card(ui, palette, points, chart);
+            }
+        }
+        ui.add_space(14.0);
     }
     if let Some(categories) = &data.expense_categories {
         card(palette).show(ui, |ui| {
@@ -334,7 +395,13 @@ fn low_stock_card(app: &AtlasApp, ui: &mut egui::Ui, palette: &Palette, data: &D
     });
 }
 
-fn metric_cards(app: &AtlasApp, ui: &mut egui::Ui, palette: &Palette, data: &Dashboard) {
+fn metric_cards(
+    app: &AtlasApp,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    data: &Dashboard,
+    points: &[MonthlyPoint],
+) {
     let currency = data.currency();
     if data.operational_only {
         let cards = [
@@ -361,31 +428,83 @@ fn metric_cards(app: &AtlasApp, ui: &mut egui::Ui, palette: &Palette, data: &Das
     }
     let cards: [(Icon, String, String, bool); 4] = [
         (
-            Icon::Wallet,
-            t!(app.locale, "Current balance").into_owned(),
-            money(data.current_balance, currency),
-            false,
-        ),
-        (
-            Icon::Boxes,
-            t!(app.locale, "Stock value").into_owned(),
-            money(data.stock_value, currency),
-            false,
-        ),
-        (
             Icon::Package,
-            t!(app.locale, "Products").into_owned(),
+            "PRODUITS".into(),
             number(data.product_count as f64),
             false,
         ),
         (
             Icon::TriangleAlert,
-            t!(app.locale, "Low stock").into_owned(),
+            "STOCK BAS".into(),
             number(data.low_stock_count as f64),
             data.low_stock_count > 0,
         ),
+        (
+            Icon::CircleCheck,
+            "À TRAITER".into(),
+            app.nav_badges
+                .data
+                .as_ref()
+                .map(|b| number(b.actions_pending.max(0) as f64))
+                .unwrap_or_else(|| "—".into()),
+            false,
+        ),
+        (
+            Icon::Wallet,
+            "VENTES DU JOUR".into(),
+            data.today_revenue
+                .filter(|value| value.is_finite())
+                .map(|value| money(value, currency))
+                .unwrap_or_else(|| "—".into()),
+            false,
+        ),
     ];
     render_metric_cards(ui, palette, &cards);
+    ui.add_space(12.0);
+    let finance = [
+        (
+            Icon::Wallet,
+            "SOLDE ACTUEL".into(),
+            data.current_balance
+                .filter(|v| v.is_finite())
+                .map(|v| money(v, currency))
+                .unwrap_or_else(|| "—".into()),
+            false,
+        ),
+        (
+            Icon::Users,
+            "CRÉANCES".into(),
+            money(data.unpaid_sales.total, currency),
+            false,
+        ),
+        (
+            Icon::Store,
+            "DETTES".into(),
+            data.unpaid_purchases
+                .as_ref()
+                .map(|v| money(v.total, currency))
+                .unwrap_or_else(|| "—".into()),
+            false,
+        ),
+        (
+            Icon::TrendingUp,
+            "PROFIT PÉRIODE".into(),
+            period_profit(points)
+                .map(|value| money(value, currency))
+                .unwrap_or_else(|| "—".into()),
+            false,
+        ),
+    ];
+    render_metric_cards(ui, palette, &finance);
+}
+
+fn period_profit(points: &[MonthlyPoint]) -> Option<f64> {
+    if points.is_empty() || points.iter().any(|point| !point.profit.is_finite()) {
+        None
+    } else {
+        let total: f64 = points.iter().map(|point| point.profit).sum();
+        total.is_finite().then_some(total)
+    }
 }
 
 fn render_metric_cards(
@@ -430,7 +549,7 @@ fn metric_card(
 ) {
     card(palette).show(ui, |ui| {
         ui.set_width(width);
-        ui.set_min_height(92.0);
+        ui.set_min_height(66.0);
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 icon(
@@ -441,12 +560,12 @@ fn metric_card(
                     } else {
                         palette.accent
                     },
-                    20.0,
+                    16.0,
                 );
                 ui.label(
                     RichText::new(label)
                         .color(palette.secondary)
-                        .font(crate::fonts::medium(12.0)),
+                        .font(crate::fonts::semibold(12.0)),
                 );
             });
             ui.add_space(8.0);
@@ -457,7 +576,7 @@ fn metric_card(
                     } else {
                         palette.text
                     })
-                    .font(crate::fonts::mono_semibold(22.0)),
+                    .font(crate::fonts::bold(24.0)),
             );
         });
     });
@@ -588,11 +707,26 @@ fn chart_card(ui: &mut egui::Ui, palette: &Palette, points: &[MonthlyPoint], cha
             bottom
         };
         let scale = if negative { height / 2.0 } else { height };
+        let grid = if palette.dark {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+        } else {
+            palette.outline
+        };
+        let first_color = if palette.dark {
+            egui::Color32::from_rgb(0x3b, 0x82, 0xf6)
+        } else {
+            palette.finance_info
+        };
+        let second_color = if palette.dark {
+            egui::Color32::from_rgb(0xf5, 0x9e, 0x0b)
+        } else {
+            palette.finance_warning
+        };
         for index in 0..=4 {
             let y = rect.top() + height * index as f32 / 4.0;
             ui.painter().line_segment(
                 [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                egui::Stroke::new(1.0, palette.outline),
+                egui::Stroke::new(1.0, grid),
             );
         }
         let slot = width / points.len() as f32;
@@ -601,8 +735,8 @@ fn chart_card(ui: &mut egui::Ui, palette: &Palette, points: &[MonthlyPoint], cha
         for (index, point) in points.iter().enumerate() {
             let center = rect.left() + slot * (index as f32 + 0.5);
             for (value, offset, color) in [
-                (first(point), -bar_width, palette.finance_info),
-                (second(point), 0.0, palette.finance_warning),
+                (first(point), -bar_width, first_color),
+                (second(point), 0.0, second_color),
             ] {
                 if let Some(value) = value.filter(|v| v.is_finite()) {
                     let h = (value.abs() / max * f64::from(scale)) as f32;
@@ -649,7 +783,7 @@ fn chart_card(ui: &mut egui::Ui, palette: &Palette, points: &[MonthlyPoint], cha
         let first_available = points.iter().any(|p| first(p).is_some_and(f64::is_finite));
         let second_available = points.iter().any(|p| second(p).is_some_and(f64::is_finite));
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("●").color(palette.finance_info));
+            ui.label(RichText::new("●").color(first_color));
             ui.label(
                 RichText::new(chart.first_label.as_ref())
                     .color(palette.secondary)
@@ -659,7 +793,7 @@ fn chart_card(ui: &mut egui::Ui, palette: &Palette, points: &[MonthlyPoint], cha
                 ui.label(RichText::new("—").color(palette.secondary));
             }
             if !chart.second_label.as_ref().is_empty() {
-                ui.label(RichText::new("●").color(palette.finance_warning));
+                ui.label(RichText::new("●").color(second_color));
                 ui.label(
                     RichText::new(chart.second_label.as_ref())
                         .color(palette.secondary)
@@ -808,6 +942,33 @@ mod tests {
 mod period_tests {
     use super::{month_label, recent_months};
     use atlas_api::models::MonthlyPoint;
+
+    #[test]
+    fn period_profit_requires_finite_available_months() {
+        assert_eq!(super::period_profit(&[]), None);
+        let points = [
+            MonthlyPoint {
+                profit: 3.0,
+                ..Default::default()
+            },
+            MonthlyPoint {
+                profit: -1.0,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(super::period_profit(&points), Some(2.0));
+        let invalid = [MonthlyPoint {
+            profit: f64::NAN,
+            ..Default::default()
+        }];
+        assert_eq!(super::period_profit(&invalid), None);
+    }
+
+    #[test]
+    fn utc_date_uses_french_labels() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        assert_eq!(super::french_date(date), "MERCREDI 25 NOVEMBRE · UTC");
+    }
 
     #[test]
     fn recent_period_is_bounded_by_available_buckets() {
