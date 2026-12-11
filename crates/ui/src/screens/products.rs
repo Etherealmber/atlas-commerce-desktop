@@ -864,6 +864,11 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
         .data(|data| data.get_temp::<usize>(page_id))
         .unwrap_or(0)
         .min(pages - 1);
+    let view_id = egui::Id::new("products-card-view");
+    let mut card_view = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(view_id))
+        .unwrap_or(false);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("{} éléments · 20 par page", products.len()))
@@ -897,7 +902,14 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
             }
         });
     });
-    ui.ctx().data_mut(|data| data.insert_temp(page_id, page));
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut card_view, false, "Liste");
+        ui.selectable_value(&mut card_view, true, "Cartes");
+    });
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(page_id, page);
+        data.insert_temp(view_id, card_view);
+    });
     if products.is_empty() {
         empty_state(
             ui,
@@ -917,7 +929,7 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
         }
     }
     let paged: Vec<_> = products.iter().skip(page * 20).take(20).collect();
-    if !paged.is_empty() && ui.available_width() >= 1000.0 {
+    if !paged.is_empty() && !card_view && ui.available_width() >= 1000.0 {
         catalog_table(app, ui, palette, &paged);
         return;
     }
@@ -1047,7 +1059,7 @@ fn catalog_table(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produ
                 ui.end_row();
                 for product in products {
                     ui.allocate_ui_with_layout(
-                        vec2(150.0, 40.0),
+                        vec2(210.0, 40.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             let source = product.image_url.as_deref().unwrap_or("");
@@ -1184,11 +1196,19 @@ fn product_actions(
     }
     if product.tracks_inventory()
         && app.role_policy().can_manage_stock()
-        && secondary_button(ui, t!(app.locale, "Adjust stock"), palette)
+        && secondary_button(
+            ui,
+            if show_summary {
+                t!(app.locale, "Adjust stock")
+            } else {
+                t!(app.locale, "Adjust")
+            },
+            palette,
+        )
     {
         app.stock_dialog = Some(StockDialog::new(product));
     }
-    if secondary_button(ui, t!(app.locale, "History"), palette) {
+    if show_summary && secondary_button(ui, t!(app.locale, "History"), palette) {
         open_history(app, product, false);
     }
     if app.role_policy().can_edit_prices() && secondary_button(ui, t!(app.locale, "Edit"), palette)

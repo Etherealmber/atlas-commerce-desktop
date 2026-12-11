@@ -61,6 +61,9 @@ msgstr "Ajouter ce serveur"
 msgid "Address"
 msgstr "Adresse"
 
+msgid "Adjust"
+msgstr "Ajuster"
+
 msgid "Adjust stock"
 msgstr "Ajuster le stock"
 
