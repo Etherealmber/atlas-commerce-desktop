@@ -658,6 +658,7 @@ pub struct AtlasApp {
     // ── editors / dialogs ──
     pub product_editor: Option<ProductEditor>,
     pub(crate) product_delete: Option<crate::screens::products::ProductDelete>,
+    pub(crate) selected_products: std::collections::BTreeSet<i64>,
     pub(crate) product_label: Option<crate::screens::products::ProductLabel>,
     pub(crate) product_label_evict: Option<String>,
     pub(crate) product_scanner_open: bool,
@@ -888,6 +889,7 @@ impl AtlasApp {
             nav_badges_retry_at: None,
             product_editor: None,
             product_delete: None,
+            selected_products: Default::default(),
             product_label: None,
             product_label_evict: None,
             product_scanner_open: false,
@@ -1527,6 +1529,7 @@ impl AtlasApp {
         self.business_search = Cache::default();
         self.product_editor = None;
         self.product_delete = None;
+        self.selected_products.clear();
         self.client_delete = None;
         self.product_scanner_open = false;
         if let Some(label) = self.product_label.take() {

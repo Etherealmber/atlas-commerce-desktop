@@ -18,7 +18,7 @@ use crate::{t, widgets};
 
 /// One undoable deletion at a time. No request is sent before the deadline.
 pub(crate) struct ProductDelete {
-    id: i64,
+    ids: Vec<i64>,
     deadline: std::time::Instant,
     job: Option<Job<Result<atlas_api::commerce::ProductDeletion, ApiError>>>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
@@ -93,12 +93,18 @@ pub(crate) fn poll_product_actions(app: &mut AtlasApp, ctx: &egui::Context) {
         }
         if pending.job.is_none() && pending.deadline <= std::time::Instant::now() {
             if let Some(client) = app.client.clone() {
-                let id = pending.id;
+                let ids = pending.ids.clone();
                 let (cancel, cancelled) = tokio::sync::oneshot::channel();
                 pending.cancel = Some(cancel);
                 pending.job = Some(app.runner.spawn(async move {
                     tokio::select! {
-                        result = client.delete_product(id) => result,
+                        result = async {
+                            if ids.len() == 1 {
+                                client.delete_product(ids[0]).await
+                            } else {
+                                client.bulk_delete_products(&ids).await
+                            }
+                        } => result,
                         _ = cancelled => Err(ApiError::client("Suppression annulée.")),
                     }
                 }));
@@ -109,9 +115,13 @@ pub(crate) fn poll_product_actions(app: &mut AtlasApp, ctx: &egui::Context) {
         }
         let result = pending.job.as_ref().and_then(Job::poll);
         if let Some(result) = result {
+            let deleted_ids = pending.ids.clone();
             app.product_delete = None;
             match result {
                 Ok(result) => {
+                    for id in deleted_ids {
+                        app.selected_products.remove(&id);
+                    }
                     let fallback = if result.archived {
                         t!(app.locale, "Product archived.")
                     } else {
@@ -120,7 +130,19 @@ pub(crate) fn poll_product_actions(app: &mut AtlasApp, ctx: &egui::Context) {
                     app.notice(result.message.unwrap_or_else(|| fallback.into_owned()));
                     app.load_products();
                 }
-                Err(error) => app.notice(error.message),
+                Err(error) => {
+                    // Bulk deletion is not atomic in every Worker version, and a
+                    // transport failure may occur after the mutation was applied.
+                    // Reload instead of retrying an operation with an unknown result.
+                    for id in deleted_ids {
+                        app.selected_products.remove(&id);
+                    }
+                    app.notice(format!(
+                        "{} Vérifiez le catalogue avant de réessayer.",
+                        error.message
+                    ));
+                    app.load_products();
+                }
             }
             ctx.request_repaint();
         } else {
@@ -929,9 +951,48 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
         }
     }
     let paged: Vec<_> = products.iter().skip(page * 20).take(20).collect();
+    if app.role_policy().can_delete_products() {
+        ui.horizontal_wrapped(|ui| {
+            let count = app.selected_products.len();
+            if count > 0 {
+                ui.label(format!("{count} sélectionné(s)"));
+                if app.product_delete.is_none() {
+                    ui.add_enabled_ui(count <= 300, |ui| {
+                        if secondary_button(ui, format!("Supprimer ({count})"), palette) {
+                            app.product_delete = Some(ProductDelete {
+                                ids: app.selected_products.iter().copied().collect(),
+                                deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+                                job: None,
+                                cancel: None,
+                            });
+                            ui.ctx().request_repaint();
+                        }
+                    }).response.on_hover_text("Une sélection multiple supprime définitivement les produits et leurs dépendances après 10 secondes.");
+                    if count > 300 {
+                        ui.label("Sélectionnez 300 produits au maximum.");
+                    } else if count > 1 {
+                        ui.label(RichText::new("Suppression définitive des produits et de leurs dépendances.").color(palette.secondary).size(12.0));
+                    }
+                }
+            }
+            if let Some(pending) = app.product_delete.as_ref() {
+                if pending.job.is_some() {
+                    ui.label("Suppression en cours…");
+                } else {
+                    let seconds = pending.deadline.saturating_duration_since(std::time::Instant::now()).as_secs_f32().ceil() as u32;
+                    if secondary_button(ui, format!("Annuler la suppression ({seconds})"), palette) {
+                        app.product_delete = None;
+                    }
+                }
+            }
+        });
+    }
     if !paged.is_empty() && !card_view && ui.available_width() >= 1000.0 {
         catalog_table(app, ui, palette, &paged);
         return;
+    }
+    if !paged.is_empty() && app.role_policy().can_delete_products() {
+        select_visible_products(app, ui, &paged, true);
     }
     for product in paged {
         ui.push_id(("catalog-product", product.id), |ui| {
@@ -939,6 +1000,9 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
                 ui.set_width(ui.available_width());
                 let wide = ui.available_width() >= 1120.0;
                 ui.horizontal(|ui| {
+                    if app.role_policy().can_delete_products() {
+                        product_selection_checkbox(app, ui, product);
+                    }
                     let source = product.image_url.as_deref().unwrap_or("");
                     let visible = ui.is_rect_visible(egui::Rect::from_min_size(
                         ui.next_widget_position(),
@@ -1010,6 +1074,53 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
     }
 }
 
+fn select_visible_products(
+    app: &mut AtlasApp,
+    ui: &mut egui::Ui,
+    products: &[&Product],
+    show_label: bool,
+) {
+    let mut all = !products.is_empty()
+        && products
+            .iter()
+            .all(|p| app.selected_products.contains(&p.id));
+    let label = if show_label { "Tout sélectionner" } else { "" };
+    if ui
+        .add_enabled(
+            app.product_delete.is_none(),
+            egui::Checkbox::new(&mut all, label),
+        )
+        .on_hover_text("Tout sélectionner sur cette page")
+        .changed()
+    {
+        for product in products {
+            if all {
+                app.selected_products.insert(product.id);
+            } else {
+                app.selected_products.remove(&product.id);
+            }
+        }
+    }
+}
+
+fn product_selection_checkbox(app: &mut AtlasApp, ui: &mut egui::Ui, product: &Product) {
+    let mut selected = app.selected_products.contains(&product.id);
+    if ui
+        .add_enabled(
+            app.product_delete.is_none(),
+            egui::Checkbox::new(&mut selected, ""),
+        )
+        .on_hover_text(format!("Sélectionner {}", product.name))
+        .changed()
+    {
+        if selected {
+            app.selected_products.insert(product.id);
+        } else {
+            app.selected_products.remove(&product.id);
+        }
+    }
+}
+
 /// Desktop list view, preserving the same role checks and mutation handlers as
 /// the narrow cards. Missing cost remains unknown, never a fabricated zero.
 fn catalog_table(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, products: &[&Product]) {
@@ -1028,6 +1139,9 @@ fn catalog_table(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produ
             .spacing(vec2(12.0, 12.0))
             .striped(true)
             .show(ui, |ui| {
+                if app.role_policy().can_delete_products() {
+                    select_visible_products(app, ui, products, false);
+                }
                 for title in ["NOM", "RÉFÉRENCE", "CATÉGORIE"] {
                     ui.label(
                         RichText::new(title)
@@ -1058,6 +1172,9 @@ fn catalog_table(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produ
                 }
                 ui.end_row();
                 for product in products {
+                    if app.role_policy().can_delete_products() {
+                        product_selection_checkbox(app, ui, product);
+                    }
                     ui.allocate_ui_with_layout(
                         vec2(210.0, 40.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -1223,7 +1340,7 @@ fn product_actions(
         let current = app
             .product_delete
             .as_ref()
-            .filter(|pending| pending.id == product.id);
+            .filter(|pending| pending.ids.len() == 1 && pending.ids[0] == product.id);
         if let Some(pending) = current {
             if pending.job.is_some() {
                 ui.label(RichText::new(t!(app.locale, "Deleting…")).color(palette.secondary));
@@ -1245,7 +1362,7 @@ fn product_actions(
             ui.add_enabled_ui(app.product_delete.is_none(), |ui| {
                 if secondary_button(ui, t!(app.locale, "Delete"), palette) {
                     app.product_delete = Some(ProductDelete {
-                        id: product.id,
+                        ids: vec![product.id],
                         deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
                         job: None,
                         cancel: None,

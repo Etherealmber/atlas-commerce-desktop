@@ -89,6 +89,28 @@ impl ApiClient {
             .send()
             .await
             .map_err(|_| ApiError::transport("Échec de la connexion au serveur."))?;
+        Self::product_deletion_response(response).await
+    }
+
+    /// `POST /api/products/bulk-delete`, after the same local undo period.
+    /// The Worker hard-deletes dependencies for bulk requests, unlike the
+    /// single-product endpoint which may archive a product with history.
+    pub async fn bulk_delete_products(&self, ids: &[i64]) -> Result<ProductDeletion, ApiError> {
+        if ids.is_empty() || ids.len() > 300 || ids.iter().any(|id| *id <= 0) {
+            return Err(ApiError::client("Sélection de produits invalide."));
+        }
+        let response = self
+            .request(reqwest::Method::POST, "/api/products/bulk-delete")
+            .json(&serde_json::json!({"ids": ids, "confirm_mode": "timed_undo", "session_confirm": true}))
+            .send()
+            .await
+            .map_err(|_| ApiError::transport("Échec de la connexion au serveur."))?;
+        Self::product_deletion_response(response).await
+    }
+
+    async fn product_deletion_response(
+        response: reqwest::Response,
+    ) -> Result<ProductDeletion, ApiError> {
         let status = response.status();
         if !status.is_success() {
             return Err(crate::error::response_into_error(response).await);
@@ -430,7 +452,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::time::Duration;
-        for delete in [false, true] {
+        for mode in ["label", "single", "bulk"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let server = std::thread::spawn(move || {
@@ -449,14 +471,14 @@ mod tests {
                     }
                 };
                 let headers = String::from_utf8_lossy(&raw[..end]).to_lowercase();
-                let path = if delete {
-                    "delete /api/products/9 http/1.1"
-                } else {
-                    "get /api/products/9/label.svg http/1.1"
+                let path = match mode {
+                    "single" => "delete /api/products/9 http/1.1",
+                    "bulk" => "post /api/products/bulk-delete http/1.1",
+                    _ => "get /api/products/9/label.svg http/1.1",
                 };
                 assert!(headers.starts_with(path));
                 assert!(headers.contains("authorization: bearer fixture-token"));
-                if delete {
+                if mode != "label" {
                     let length: usize = headers
                         .lines()
                         .find_map(|line| {
@@ -475,8 +497,11 @@ mod tests {
                     assert_eq!(body["confirm_mode"], "timed_undo");
                     assert_eq!(body["session_confirm"], true);
                     assert!(body.get("confirm_password").is_none());
+                    if mode == "bulk" {
+                        assert_eq!(body["ids"], serde_json::json!([9, 10]));
+                    }
                 }
-                let (content_type, body) = if delete {
+                let (content_type, body) = if mode != "label" {
                     (
                         "application/json",
                         r#"{"success":true,"archived":true,"message":"Archivé"}"#,
@@ -493,9 +518,15 @@ mod tests {
             let client =
                 ApiClient::new(&format!("http://{address}"), "fixture", "fixture").unwrap();
             client.set_token(Some("fixture-token".into()));
-            if delete {
+            if mode != "label" {
                 let result = runner
-                    .spawn(async move { client.delete_product(9).await })
+                    .spawn(async move {
+                        if mode == "bulk" {
+                            client.bulk_delete_products(&[9, 10]).await
+                        } else {
+                            client.delete_product(9).await
+                        }
+                    })
                     .wait()
                     .unwrap()
                     .unwrap();
@@ -510,6 +541,20 @@ mod tests {
                 assert!(result.starts_with(b"<svg"));
             }
             server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn bulk_product_delete_rejects_invalid_or_unbounded_selections() {
+        let runner = atlas_core::jobs::JobRunner::new();
+        let client = ApiClient::new("http://127.0.0.1:1", "fixture", "fixture").unwrap();
+        for ids in [vec![], vec![0], vec![-1], vec![1; 301]] {
+            let client = client.clone();
+            let result = runner
+                .spawn(async move { client.bulk_delete_products(&ids).await })
+                .wait()
+                .unwrap();
+            assert!(result.is_err());
         }
     }
 
