@@ -547,9 +547,8 @@ mod tests {
     #[test]
     fn bulk_product_delete_rejects_invalid_or_unbounded_selections() {
         let runner = atlas_core::jobs::JobRunner::new();
-        let client = ApiClient::new("http://127.0.0.1:1", "fixture", "fixture").unwrap();
         for ids in [vec![], vec![0], vec![-1], vec![1; 301]] {
-            let client = client.clone();
+            let client = ApiClient::new("http://127.0.0.1:1", "fixture", "fixture").unwrap();
             let result = runner
                 .spawn(async move { client.bulk_delete_products(&ids).await })
                 .wait()
