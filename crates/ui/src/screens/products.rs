@@ -412,6 +412,20 @@ fn load_history(app: &mut AtlasApp) {
     );
 }
 
+fn open_history(app: &mut AtlasApp, product: &Product, full: bool) {
+    app.stock_history = Some(StockHistory {
+        product_id: product.id,
+        product_name: product.name.clone(),
+        full,
+        offset: 0,
+        rows: Vec::new(),
+        loaded: false,
+        error: None,
+        job: None,
+    });
+    load_history(app);
+}
+
 pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
     if app
         .stock_history
@@ -939,16 +953,27 @@ fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produc
                         vec2(identity_width, 40.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&product.name)
-                                        .color(palette.text)
-                                        .strong()
-                                        .size(14.0),
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&product.name)
+                                            .color(palette.text)
+                                            .strong()
+                                            .size(14.0),
+                                    )
+                                    .truncate(),
                                 )
-                                .truncate(),
-                            );
-                            let subtitle = product.subtitle();
+                                .on_hover_text(format!("Ouvrir {}", product.name))
+                                .clicked()
+                            {
+                                open_history(app, product, true);
+                            }
+                            let subtitle = product
+                                .description
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| product.subtitle());
                             if !subtitle.is_empty() {
                                 ui.add(
                                     egui::Label::new(
@@ -1021,10 +1046,58 @@ fn catalog_table(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, produ
                 }
                 ui.end_row();
                 for product in products {
-                    ui.add_sized(
-                        [125.0, 36.0],
-                        egui::Label::new(RichText::new(&product.name).strong().color(palette.text))
-                            .truncate(),
+                    ui.allocate_ui_with_layout(
+                        vec2(150.0, 40.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let source = product.image_url.as_deref().unwrap_or("");
+                            let visible = ui.is_rect_visible(egui::Rect::from_min_size(
+                                ui.next_widget_position(),
+                                vec2(36.0, 36.0),
+                            ));
+                            let image = if visible && !source.is_empty() {
+                                app.client.as_ref().and_then(|client| {
+                                    app.product_images.get(source, client, &app.runner)
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(uri) = image {
+                                ui.add(egui::Image::new(uri).fit_to_exact_size(vec2(36.0, 36.0)));
+                            } else {
+                                icon(ui, Icon::Package, palette.accent, 20.0);
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_max_width(ui.available_width());
+                                let response = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&product.name)
+                                                .strong()
+                                                .color(palette.text),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!("Ouvrir {}", product.name));
+                                if response.clicked() {
+                                    open_history(app, product, true);
+                                }
+                                if let Some(description) = product
+                                    .description
+                                    .as_deref()
+                                    .filter(|text| !text.is_empty())
+                                {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(description)
+                                                .color(palette.dim)
+                                                .size(11.0),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            });
+                        },
                     );
                     ui.add_sized(
                         [86.0, 36.0],
@@ -1116,17 +1189,7 @@ fn product_actions(
         app.stock_dialog = Some(StockDialog::new(product));
     }
     if secondary_button(ui, t!(app.locale, "History"), palette) {
-        app.stock_history = Some(StockHistory {
-            product_id: product.id,
-            product_name: product.name.clone(),
-            full: false,
-            offset: 0,
-            rows: Vec::new(),
-            loaded: false,
-            error: None,
-            job: None,
-        });
-        load_history(app);
+        open_history(app, product, false);
     }
     if app.role_policy().can_edit_prices() && secondary_button(ui, t!(app.locale, "Edit"), palette)
     {
