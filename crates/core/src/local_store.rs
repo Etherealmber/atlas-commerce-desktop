@@ -33,6 +33,33 @@ pub enum StoreError {
     Database(#[from] rusqlite::Error),
 }
 
+/// A minimal, validated product draft for future local CRUD integration.
+/// Prices use integer minor currency units, never floating-point arithmetic.
+/// This type does not yet define inventory, tax, sync or server mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalProduct {
+    pub name: String,
+    pub price_minor: i64,
+    pub currency: String,
+}
+
+impl LocalProduct {
+    /// Validate the local draft before storing it.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 256
+            || self.name.chars().any(char::is_control)
+            || self.price_minor < 0
+            || self.currency.len() != 3
+            || !self.currency.bytes().all(|byte| byte.is_ascii_uppercase())
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        Ok(())
+    }
+}
+
 /// A locally stored record. A tombstone has no document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalRecord {
@@ -172,6 +199,19 @@ impl LocalStore {
         })
     }
 
+    /// Validate and atomically save a local product draft and journal entry.
+    /// This does not perform a remote mutation or establish a sync contract.
+    pub fn put_product(
+        &mut self,
+        id: &str,
+        expected_revision: Option<i64>,
+        product: &LocalProduct,
+    ) -> Result<LocalRecord, StoreError> {
+        product.validate()?;
+        let document = serde_json::to_string(product).map_err(|_| StoreError::InvalidRecord)?;
+        self.put("product", id, expected_revision, Some(&document))
+    }
+
     /// Read a bounded page of journal entries in commit order.
     pub fn journal_after(
         &self,
@@ -268,6 +308,35 @@ mod tests {
         let record = store.get("product", "p1").unwrap().unwrap();
         assert_eq!(record.revision, 1);
         assert_eq!(record.document.as_deref(), Some("{}"));
+        assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn product_drafts_validate_minor_units_and_exclude_unknown_fields() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let mut product = LocalProduct {
+            name: "Example".into(),
+            price_minor: 1200,
+            currency: "MAD".into(),
+        };
+        assert_eq!(store.put_product("p1", None, &product).unwrap().revision, 1);
+        product.price_minor = -1;
+        assert!(matches!(
+            store.put_product("p1", Some(1), &product),
+            Err(StoreError::InvalidRecord)
+        ));
+        product.price_minor = 100;
+        product.currency = "mad".into();
+        assert!(matches!(
+            store.put_product("p1", Some(1), &product),
+            Err(StoreError::InvalidRecord)
+        ));
+        assert!(
+            serde_json::from_str::<LocalProduct>(
+                r#"{"name":"X","price_minor":1,"currency":"MAD","unexpected":"value"}"#
+            )
+            .is_err()
+        );
         assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
     }
 

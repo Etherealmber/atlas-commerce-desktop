@@ -9,6 +9,9 @@ offline mode or used to claim web parity.
 
 - SQLite schema v1 is migrated in a transaction at open, not on reads.
   Unknown newer schemas are rejected. No example data is inserted.
+- A minimal typed product draft validates a nonempty name, nonnegative integer
+  minor-unit price and uppercase three-letter currency. It is not yet wired to
+  UI, server models, inventory, or complete domain validation.
 - Record changes and append-only mutation journal entries commit atomically;
   expected revisions reject conflicting local edits. Deletions are tombstones.
 - Journal entries have stable UUID keys and bounded ordered pagination. This
@@ -62,7 +65,7 @@ exemption for other advisories.
    requests and offline dependencies, implement secure custom-scheme routing
    and a narrowly scoped typed IPC bridge for each supported platform. Preserve
    native authentication and prevent untrusted navigation from invoking IPC.
-2. Define typed local domain models, validation and migrations for products,
+2. Complete typed local domain models, validation and migrations for products,
    clients, invoices, settings, roles, and financial invariants. Connect CRUD
    and app startup, with no demo data by default. Avoid enabling unimplemented
    flows as if they were functional.
