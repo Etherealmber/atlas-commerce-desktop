@@ -52,8 +52,9 @@ CI run `50667964462` reported `RUSTSEC-2026-0459` in bundled
 `libsqlite3-sys 0.36.0` (fixed in 0.39.0). The full OSV log was recovered
 from the `vulnerability diagnostics` check-run output on commit `fa397e0`;
 artifact download was not required. `rusqlite` has been upgraded to 0.41.1,
-which declares `libsqlite3-sys 0.39.0`. CI must confirm the resolved versions,
-scan, build and tests; this is not a blanket exemption for other advisories.
+which declares `libsqlite3-sys 0.39.0`. CI run `50695043545` passed the OSV
+scan, quality checks and tests on Windows, macOS and Linux; this is not a blanket
+exemption for other advisories.
 
 ## Remaining integration and decisions
 
@@ -81,7 +82,7 @@ scan, build and tests; this is not a blanket exemption for other advisories.
 | --- | --- | --- |
 | Cold boot with network unavailable and no server | Not implemented | App launches; no network probes; usable empty workspace |
 | Offline create/edit/delete: products, clients, invoices, settings | Not implemented | UI/API validation, atomic record + journal, financial invariants |
-| Restart after edits/deletion | Partial primitive test only | Full app preserves all records, tombstones and journal |
+| Restart after edits/deletion | Partial primitive tests passed in CI `50695043545` | Full app must preserve all records, tombstones and journal |
 | Reconnect and replay with backoff/idempotency | Not implemented | Server-backed contract tests, duplicate and crash/retry cases |
 | Conflict detection and resolution | Local revision check only | Remote conflicts presented and resolved without silent data loss |
 | Backup and restore | Not implemented | Consistent backup, restore into clean app, integrity and permissions checks |
