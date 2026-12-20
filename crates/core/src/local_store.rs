@@ -272,6 +272,36 @@ mod tests {
     }
 
     #[test]
+    fn fresh_store_contains_no_demo_records() {
+        let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let records: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM local_records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(records, 0);
+        assert!(store.journal_after(0, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn independent_connections_detect_stale_edits() {
+        let path =
+            std::env::temp_dir().join(format!("atlas-local-{}.sqlite", uuid::Uuid::new_v4()));
+        {
+            let mut first = LocalStore::open(&path).unwrap();
+            let mut second = LocalStore::open(&path).unwrap();
+            first.put("product", "p1", None, Some("{}")).unwrap();
+            second.put("product", "p1", Some(1), Some("[]")).unwrap();
+            assert!(matches!(
+                first.put("product", "p1", Some(1), Some("{}")),
+                Err(StoreError::Conflict)
+            ));
+            assert_eq!(first.get("product", "p1").unwrap().unwrap().revision, 2);
+            assert_eq!(first.journal_after(0, 10).unwrap().len(), 2);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn refuses_newer_schemas() {
         let db = Connection::open_in_memory().unwrap();
         db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)

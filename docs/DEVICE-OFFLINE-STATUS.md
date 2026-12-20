@@ -18,6 +18,43 @@ offline mode or used to claim web parity.
   model, secure backup/restore, and a key-management/encryption design. Existing
   OS credential-vault behavior is unchanged.
 
+## Storage threat model and encryption boundary
+
+The current SQLite database contains plaintext business records and journal
+snapshots, potentially including names, addresses, invoice details and stock
+levels. It is unsuitable for production or shared machines. SQLite rollback
+journals, temporary files, backups and filesystem snapshots may contain the
+same information. Deleting a record or encrypting only the main file later
+cannot reliably erase previous plaintext copies. Local OS administrators, other
+processes running as the same user, malware, and unencrypted backups are outside
+the protection offered by a file permission check alone.
+
+Before exposing this store, require an app-owned private directory and
+platform-specific verification of ownership, symlinks/reparse points and ACLs,
+including the database and sidecars. Fail closed if protection cannot be
+established; do not rely on a process-wide umask or a best-effort chmod. The
+current `LocalStore::open` does **not** enforce those guarantees.
+
+A production encryption design must use authenticated encryption with keys
+created on-device and wrapped by the existing OS credential vault, never stored
+in SQLite, journal records, backup files, logs or IPC responses. Evaluate an
+actively maintained encrypted SQLite implementation and its handling of WAL,
+rollback journals, temporary files and backups on all three platforms before
+choosing it. Define key rotation, recovery when the vault is unavailable,
+account/server isolation, integrity verification and restore to a new device.
+Do not silently fall back to plaintext, a hardcoded key, or an in-memory vault.
+Encrypted backups need explicit user-controlled recovery material; credentials
+and OS-vault entries remain excluded. None of these mechanisms is implemented.
+
+## Security scan investigation
+
+CI run `50667964462` reported `RUSTSEC-2026-0459` in bundled
+`libsqlite3-sys 0.36.0` (fixed in 0.39.0). The full OSV log was recovered
+from the `vulnerability diagnostics` check-run output on commit `fa397e0`;
+artifact download was not required. `rusqlite` has been upgraded to 0.41.1,
+which declares `libsqlite3-sys 0.39.0`. CI must confirm the resolved versions,
+scan, build and tests; this is not a blanket exemption for other advisories.
+
 ## Remaining integration and decisions
 
 1. Pin and package the web source and its built assets, audit all external

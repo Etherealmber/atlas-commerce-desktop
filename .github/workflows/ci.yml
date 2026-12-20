@@ -50,9 +50,11 @@ jobs:
       - name: Formatting
         run: |
           mkdir -p "$LOG_DIR"
-          cargo fmt --all --check 2>&1 | tee "$LOG_DIR/fmt.log"
+          cargo fmt --all -- --check 2>&1 | tee "$LOG_DIR/fmt.log"
+      - name: Check workspace
+        run: cargo check --workspace --all-targets 2>&1 | tee "$LOG_DIR/check.log"
       - name: Clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings 2>&1 | tee "$LOG_DIR/clippy-default.log"
+        run: cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee "$LOG_DIR/clippy-default.log"
       - name: Clippy (all features)
         run: cargo clippy --all-targets --all-features -- -D warnings 2>&1 | tee "$LOG_DIR/clippy-all-features.log"
       - name: Rustdoc
@@ -211,6 +213,9 @@ jobs:
             done
             exit "$status"
           fi
+      - name: Local storage tests
+        shell: bash
+        run: cargo test -p atlas-core local_store 2>&1 | tee "$LOG_DIR/local-store.log"
       - name: Documentation tests
         shell: bash
         run: |
@@ -369,7 +374,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           head_sha="${{ github.event.pull_request.head.sha || github.sha }}"
-          sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/osv.log" | head -c 60000 > /tmp/osv-diagnostics.txt
+          # Results are at the end after image-pull progress. Keep the final
+          # 60 KB in the check-run API, which remains readable when artifact
+          # downloads are unavailable; retain the full log as an artifact.
+          if [ -f "$LOG_DIR/osv.log" ]; then
+            sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/osv.log" | tail -c 60000 > /tmp/osv-diagnostics.txt
+          else
+            echo 'OSV log was not produced; inspect the scan setup step.' > /tmp/osv-diagnostics.txt
+          fi
           gh api -X POST "repos/${{ github.repository }}/check-runs" \
             -f name="vulnerability diagnostics" -f head_sha="$head_sha" \
             -f status=completed -f conclusion=neutral \
