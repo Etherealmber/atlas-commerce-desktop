@@ -1,0 +1,302 @@
+//! Transactional local records and an immutable mutation journal.
+//!
+//! This is a storage primitive, not a sync implementation. In particular it
+//! never contacts a server or assumes that a server accepts idempotency keys.
+//! The SQLite file is **not encrypted**: callers must not store credentials in
+//! it, and must provide OS-level protection for business data. Session secrets
+//! remain in the system vault.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const SCHEMA_VERSION: i64 = 1;
+const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+
+/// Errors deliberately distinguish local edit conflicts from storage errors.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// The file uses a schema newer than this binary understands.
+    #[error("Unsupported local database version: {0}")]
+    NewerSchema(i64),
+    /// The supplied key or JSON document is invalid or too large.
+    #[error("Invalid local record")]
+    InvalidRecord,
+    /// The caller edited an obsolete revision, or a record already exists.
+    #[error("Local record revision conflict")]
+    Conflict,
+    /// SQLite could not complete the operation.
+    #[error("Local database error")]
+    Database(#[from] rusqlite::Error),
+}
+
+/// A locally stored record. A tombstone has no document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalRecord {
+    pub kind: String,
+    pub id: String,
+    pub revision: i64,
+    pub document: Option<String>,
+}
+
+/// A durable journal entry. Its key is generated once, at commit time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub sequence: i64,
+    pub idempotency_key: String,
+    pub kind: String,
+    pub record_id: String,
+    pub revision: i64,
+    pub document: Option<String>,
+}
+
+/// Owns one SQLite connection. Open and operate off the UI thread.
+pub struct LocalStore {
+    connection: Connection,
+}
+
+impl LocalStore {
+    /// Open the explicitly chosen file and migrate it before returning.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::initialize(Connection::open(path)?)
+    }
+
+    fn initialize(mut connection: Connection) -> Result<Self, StoreError> {
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::NewerSchema(version));
+        }
+        if version == 0 {
+            tx.execute_batch(
+                "CREATE TABLE local_records (
+                    kind TEXT NOT NULL, record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK(revision > 0), document TEXT,
+                    PRIMARY KEY (kind, record_id)
+                );
+                CREATE TABLE mutation_journal (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL, record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL, document TEXT,
+                    UNIQUE(kind, record_id, revision)
+                );
+                CREATE TRIGGER journal_no_update BEFORE UPDATE ON mutation_journal
+                    BEGIN SELECT RAISE(ABORT, 'journal is append-only'); END;
+                CREATE TRIGGER journal_no_delete BEFORE DELETE ON mutation_journal
+                    BEGIN SELECT RAISE(ABORT, 'journal is append-only'); END;
+                PRAGMA user_version = 1;",
+            )?;
+        }
+        tx.commit()?;
+        Ok(Self { connection })
+    }
+
+    /// Read a record, including tombstones, without performing network access.
+    pub fn get(&self, kind: &str, id: &str) -> Result<Option<LocalRecord>, StoreError> {
+        validate_key(kind, id)?;
+        self.connection
+            .query_row(
+                "SELECT revision, document FROM local_records WHERE kind = ?1 AND record_id = ?2",
+                params![kind, id],
+                |row| {
+                    Ok(LocalRecord {
+                        kind: kind.into(),
+                        id: id.into(),
+                        revision: row.get(0)?,
+                        document: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Atomically commit a record and its journal entry. `expected_revision`
+    /// is `None` for creation and `Some` for updates or deletion. A `None`
+    /// document writes a tombstone, preserving deletion across restarts.
+    pub fn put(
+        &mut self,
+        kind: &str,
+        id: &str,
+        expected_revision: Option<i64>,
+        document: Option<&str>,
+    ) -> Result<LocalRecord, StoreError> {
+        validate_key(kind, id)?;
+        if let Some(value) = document {
+            if value.len() > MAX_DOCUMENT_BYTES
+                || serde_json::from_str::<serde_json::Value>(value).is_err()
+            {
+                return Err(StoreError::InvalidRecord);
+            }
+        } else if expected_revision.is_none() {
+            return Err(StoreError::InvalidRecord);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM local_records WHERE kind = ?1 AND record_id = ?2",
+                params![kind, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current != expected_revision {
+            return Err(StoreError::Conflict);
+        }
+        let revision = current
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(StoreError::Conflict)?;
+        tx.execute(
+            "INSERT INTO local_records(kind, record_id, revision, document) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, record_id) DO UPDATE SET revision = excluded.revision, document = excluded.document",
+            params![kind, id, revision, document],
+        )?;
+        tx.execute(
+            "INSERT INTO mutation_journal(idempotency_key, kind, record_id, revision, document) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![uuid::Uuid::new_v4().to_string(), kind, id, revision, document],
+        )?;
+        tx.commit()?;
+        Ok(LocalRecord {
+            kind: kind.into(),
+            id: id.into(),
+            revision,
+            document: document.map(str::to_owned),
+        })
+    }
+
+    /// Read a bounded page of journal entries in commit order.
+    pub fn journal_after(
+        &self,
+        sequence: i64,
+        limit: u32,
+    ) -> Result<Vec<JournalEntry>, StoreError> {
+        if sequence < 0 || !(1..=500).contains(&limit) {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT sequence, idempotency_key, kind, record_id, revision, document
+             FROM mutation_journal WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![sequence, limit], |row| {
+            Ok(JournalEntry {
+                sequence: row.get(0)?,
+                idempotency_key: row.get(1)?,
+                kind: row.get(2)?,
+                record_id: row.get(3)?,
+                revision: row.get(4)?,
+                document: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+}
+
+fn validate_key(kind: &str, id: &str) -> Result<(), StoreError> {
+    if kind.is_empty()
+        || kind.len() > 64
+        || id.is_empty()
+        || id.len() > 128
+        || kind.chars().any(char::is_control)
+        || id.chars().any(char::is_control)
+    {
+        return Err(StoreError::InvalidRecord);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_are_atomic_conflict_checked_and_append_only() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let first = store
+            .put("product", "p1", None, Some(r#"{"name":"Example"}"#))
+            .unwrap();
+        assert_eq!(first.revision, 1);
+        assert!(matches!(
+            store.put("product", "p1", None, Some("{}")),
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.put("product", "p1", Some(1), Some("bad json")),
+            Err(StoreError::InvalidRecord)
+        ));
+        let second = store.put("product", "p1", Some(1), Some("{}")).unwrap();
+        assert_eq!(second.revision, 2);
+        store.put("product", "p1", Some(2), None).unwrap();
+        assert_eq!(store.get("product", "p1").unwrap().unwrap().document, None);
+        let entries = store.journal_after(0, 10).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_ne!(entries[0].idempotency_key, entries[1].idempotency_key);
+        assert_eq!(
+            store.journal_after(entries[0].sequence, 1).unwrap(),
+            entries[1..2]
+        );
+        assert!(
+            store
+                .connection
+                .execute("DELETE FROM mutation_journal", [])
+                .is_err()
+        );
+        assert!(
+            store
+                .connection
+                .execute("UPDATE mutation_journal SET document = NULL", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn journal_failure_rolls_back_record_change() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        store.put("product", "p1", None, Some("{}")).unwrap();
+        store.connection.execute_batch("CREATE TRIGGER reject_append BEFORE INSERT ON mutation_journal BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+        assert!(matches!(
+            store.put("product", "p1", Some(1), Some("[]")),
+            Err(StoreError::Database(_))
+        ));
+        let record = store.get("product", "p1").unwrap().unwrap();
+        assert_eq!(record.revision, 1);
+        assert_eq!(record.document.as_deref(), Some("{}"));
+        assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refuses_newer_schemas() {
+        let db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(matches!(
+            LocalStore::initialize(db),
+            Err(StoreError::NewerSchema(_))
+        ));
+    }
+
+    #[test]
+    fn record_and_journal_survive_reopening() {
+        let path =
+            std::env::temp_dir().join(format!("atlas-local-{}.sqlite", uuid::Uuid::new_v4()));
+        {
+            let mut store = LocalStore::open(&path).unwrap();
+            store
+                .put("client", "c1", None, Some(r#"{"name":"Example"}"#))
+                .unwrap();
+        }
+        {
+            let store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get("client", "c1").unwrap().unwrap().revision, 1);
+            assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}

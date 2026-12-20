@@ -11,6 +11,7 @@ pub mod device;
 pub mod dirs;
 pub mod format;
 pub mod jobs;
+pub mod local_store;
 pub mod servers;
 pub mod session;
 pub mod settings;
