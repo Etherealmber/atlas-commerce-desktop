@@ -16,6 +16,9 @@ offline mode or used to claim web parity.
 - A minimal typed client draft supports the same local CRUD and tombstone
   operations with name validation. Contact details, account relationships,
   server mappings and complete domain validation are not implemented.
+- An isolated, strictly typed display-preferences draft supports theme,
+  language and reduced-motion fields with revision-checked writes and
+  tombstones. It is not connected to live settings, roles, permissions or sync.
 - Record changes and append-only mutation journal entries commit atomically;
   expected revisions reject conflicting local edits. Deletions are tombstones.
 - Journal entries have stable UUID keys and bounded ordered pagination. This

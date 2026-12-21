@@ -81,6 +81,34 @@ impl LocalClient {
     }
 }
 
+/// Theme choices supported by the experimental local preferences draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalTheme {
+    System,
+    Light,
+    Dark,
+}
+
+/// Languages supported by the experimental local preferences draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalLanguage {
+    #[serde(rename = "fr")]
+    French,
+    #[serde(rename = "en")]
+    English,
+}
+
+/// Non-secret display preferences, not connected to live application settings.
+/// This draft does not define roles, permissions, account state or sync policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPreferences {
+    pub theme: LocalTheme,
+    pub language: LocalLanguage,
+    pub reduced_motion: bool,
+}
+
 /// A locally stored record. A tombstone has no document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalRecord {
@@ -291,6 +319,37 @@ impl LocalStore {
         expected_revision: i64,
     ) -> Result<LocalRecord, StoreError> {
         self.put("client", id, Some(expected_revision), None)
+    }
+
+    /// Read the isolated display-preferences draft, or `None` if absent/deleted.
+    pub fn get_preferences(&self) -> Result<Option<(i64, LocalPreferences)>, StoreError> {
+        let Some(record) = self.get("preferences", "display")? else {
+            return Ok(None);
+        };
+        let Some(document) = record.document else {
+            return Ok(None);
+        };
+        let preferences = serde_json::from_str::<LocalPreferences>(&document)
+            .map_err(|_| StoreError::InvalidRecord)?;
+        Ok(Some((record.revision, preferences)))
+    }
+
+    /// Atomically save a strictly typed display-preferences draft and journal entry.
+    pub fn put_preferences(
+        &mut self,
+        expected_revision: Option<i64>,
+        preferences: &LocalPreferences,
+    ) -> Result<LocalRecord, StoreError> {
+        let document = serde_json::to_string(preferences).map_err(|_| StoreError::InvalidRecord)?;
+        self.put("preferences", "display", expected_revision, Some(&document))
+    }
+
+    /// Tombstone the display-preferences draft with revision checking.
+    pub fn delete_preferences(
+        &mut self,
+        expected_revision: i64,
+    ) -> Result<LocalRecord, StoreError> {
+        self.put("preferences", "display", Some(expected_revision), None)
     }
 
     /// Read a bounded page of journal entries in commit order.
@@ -534,6 +593,82 @@ mod tests {
             store.get_client("c1"),
             Err(StoreError::InvalidRecord)
         ));
+    }
+
+    #[test]
+    fn preferences_crud_is_revision_checked_and_survives_restart() {
+        let path =
+            std::env::temp_dir().join(format!("atlas-prefs-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut preferences = LocalPreferences {
+            theme: LocalTheme::Dark,
+            language: LocalLanguage::French,
+            reduced_motion: false,
+        };
+        {
+            let mut first = LocalStore::open(&path).unwrap();
+            let mut second = LocalStore::open(&path).unwrap();
+            assert_eq!(first.get_preferences().unwrap(), None);
+            assert_eq!(
+                first.put_preferences(None, &preferences).unwrap().revision,
+                1
+            );
+            preferences.reduced_motion = true;
+            assert_eq!(
+                second
+                    .put_preferences(Some(1), &preferences)
+                    .unwrap()
+                    .revision,
+                2
+            );
+            assert!(matches!(
+                first.put_preferences(Some(1), &preferences),
+                Err(StoreError::Conflict)
+            ));
+            assert!(matches!(
+                first.delete_preferences(1),
+                Err(StoreError::Conflict)
+            ));
+        }
+        {
+            let mut store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get_preferences().unwrap(), Some((2, preferences)));
+            assert_eq!(store.delete_preferences(2).unwrap().revision, 3);
+            assert_eq!(store.get_preferences().unwrap(), None);
+        }
+        {
+            let store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get_preferences().unwrap(), None);
+            let journal = store.journal_after(0, 10).unwrap();
+            assert_eq!(journal.len(), 3);
+            assert_eq!(journal.last().unwrap().document, None);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn preferences_reject_unknown_fields_and_invalid_values() {
+        for json in [
+            r#"{"theme":"unknown","language":"fr","reduced_motion":false}"#,
+            r#"{"theme":"dark","language":"other","reduced_motion":false}"#,
+            r#"{"theme":"dark","language":"fr","reduced_motion":false,"unexpected":"value"}"#,
+            r#"{"theme":"dark","language":"fr"}"#,
+        ] {
+            assert!(serde_json::from_str::<LocalPreferences>(json).is_err());
+        }
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        store
+            .put(
+                "preferences",
+                "display",
+                None,
+                Some(r#"{"theme":"wrong","language":"fr","reduced_motion":false}"#),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.get_preferences(),
+            Err(StoreError::InvalidRecord)
+        ));
+        assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
     }
 
     #[test]
