@@ -13,6 +13,9 @@ offline mode or used to claim web parity.
   minor-unit price and uppercase three-letter currency. Typed create, read,
   update and tombstone operations use the local journal and revision checks;
   they are not wired to UI, server models, inventory, or complete domain validation.
+- A minimal typed client draft supports the same local CRUD and tombstone
+  operations with name validation. Contact details, account relationships,
+  server mappings and complete domain validation are not implemented.
 - Record changes and append-only mutation journal entries commit atomically;
   expected revisions reject conflicting local edits. Deletions are tombstones.
 - Journal entries have stable UUID keys and bounded ordered pagination. This

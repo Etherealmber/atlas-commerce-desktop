@@ -60,6 +60,27 @@ impl LocalProduct {
     }
 }
 
+/// A minimal client draft for future local CRUD integration.
+/// It has no credentials, contact details, server mapping or sync semantics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalClient {
+    pub name: String,
+}
+
+impl LocalClient {
+    /// Validate the local draft before storage.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 256
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        Ok(())
+    }
+}
+
 /// A locally stored record. A tombstone has no document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalRecord {
@@ -237,6 +258,41 @@ impl LocalStore {
         self.put("product", id, expected_revision, Some(&document))
     }
 
+    /// Read a validated client draft and its revision, or `None` for a tombstone.
+    pub fn get_client(&self, id: &str) -> Result<Option<(i64, LocalClient)>, StoreError> {
+        let Some(record) = self.get("client", id)? else {
+            return Ok(None);
+        };
+        let Some(document) = record.document else {
+            return Ok(None);
+        };
+        let client: LocalClient =
+            serde_json::from_str(&document).map_err(|_| StoreError::InvalidRecord)?;
+        client.validate()?;
+        Ok(Some((record.revision, client)))
+    }
+
+    /// Save a client draft and append its journal entry atomically.
+    pub fn put_client(
+        &mut self,
+        id: &str,
+        expected_revision: Option<i64>,
+        client: &LocalClient,
+    ) -> Result<LocalRecord, StoreError> {
+        client.validate()?;
+        let document = serde_json::to_string(client).map_err(|_| StoreError::InvalidRecord)?;
+        self.put("client", id, expected_revision, Some(&document))
+    }
+
+    /// Tombstone a client using optimistic concurrency control.
+    pub fn delete_client(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<LocalRecord, StoreError> {
+        self.put("client", id, Some(expected_revision), None)
+    }
+
     /// Read a bounded page of journal entries in commit order.
     pub fn journal_after(
         &self,
@@ -402,6 +458,82 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn typed_client_crud_survives_restart_and_rejects_stale_updates() {
+        let path =
+            std::env::temp_dir().join(format!("atlas-client-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut client = LocalClient {
+            name: "Example".into(),
+        };
+        {
+            let mut store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get_client("c1").unwrap(), None);
+            assert_eq!(store.put_client("c1", None, &client).unwrap().revision, 1);
+            client.name = "Example updated".into();
+            assert_eq!(
+                store.put_client("c1", Some(1), &client).unwrap().revision,
+                2
+            );
+            assert!(matches!(
+                store.delete_client("c1", 1),
+                Err(StoreError::Conflict)
+            ));
+            assert!(matches!(
+                store.put_client("c1", None, &client),
+                Err(StoreError::Conflict)
+            ));
+        }
+        {
+            let mut store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get_client("c1").unwrap(), Some((2, client)));
+            store.delete_client("c1", 2).unwrap();
+            assert_eq!(store.get_client("c1").unwrap(), None);
+            assert_eq!(store.get("client", "c1").unwrap().unwrap().revision, 3);
+        }
+        {
+            let store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get_client("c1").unwrap(), None);
+            let entries = store.journal_after(0, 10).unwrap();
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries.last().unwrap().document, None);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn client_validation_rejects_invalid_names_and_unknown_fields_without_writing() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        for name in [
+            "".to_owned(),
+            "  ".to_owned(),
+            "line\nbreak".to_owned(),
+            "x".repeat(257),
+        ] {
+            assert!(matches!(
+                store.put_client("c1", None, &LocalClient { name }),
+                Err(StoreError::InvalidRecord)
+            ));
+        }
+        assert!(
+            serde_json::from_str::<LocalClient>(r#"{"name":"Example","unexpected":"value"}"#)
+                .is_err()
+        );
+        assert!(store.get_client("c1").unwrap().is_none());
+        assert!(store.journal_after(0, 10).unwrap().is_empty());
+        store
+            .put(
+                "client",
+                "c1",
+                None,
+                Some(r#"{"name":"Example","unexpected":"value"}"#),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.get_client("c1"),
+            Err(StoreError::InvalidRecord)
+        ));
     }
 
     #[test]
