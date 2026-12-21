@@ -1,3 +1,5 @@
+<!-- Reference fixture: these measurements are not a claim of current desktop parity. -->
+
 # Desktop login: pixel reference (measured from the real web page)
 
 These numbers come from rendering the **production web login** (`src/pages/Login.tsx` and

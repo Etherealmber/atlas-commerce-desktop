@@ -1,3 +1,5 @@
+> Historical audit only; it does not establish current behavior, an embedded web frontend, or visual parity.
+
 # Parité avec le ERP web Atlas Commerce
 
 État de référence généré le 2026-10-23 à partir du dépôt `Etherealmber/atlas-commerce`

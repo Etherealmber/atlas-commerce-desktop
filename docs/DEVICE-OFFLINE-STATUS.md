@@ -10,8 +10,9 @@ offline mode or used to claim web parity.
 - SQLite schema v1 is migrated in a transaction at open, not on reads.
   Unknown newer schemas are rejected. No example data is inserted.
 - A minimal typed product draft validates a nonempty name, nonnegative integer
-  minor-unit price and uppercase three-letter currency. It is not yet wired to
-  UI, server models, inventory, or complete domain validation.
+  minor-unit price and uppercase three-letter currency. Typed create, read,
+  update and tombstone operations use the local journal and revision checks;
+  they are not wired to UI, server models, inventory, or complete domain validation.
 - Record changes and append-only mutation journal entries commit atomically;
   expected revisions reject conflicting local edits. Deletions are tombstones.
 - Journal entries have stable UUID keys and bounded ordered pagination. This

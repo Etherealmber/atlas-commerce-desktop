@@ -1,3 +1,5 @@
+> Historical measurements; screenshots and reference revisions may differ from the current app. Do not treat unmeasured states as passing.
+
 # Parité web — état des vérifications
 
 Audit fonctionnel précédent : [PARITE-WEB-HISTORIQUE.md](PARITE-WEB-HISTORIQUE.md).

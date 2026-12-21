@@ -1,3 +1,5 @@
+<!-- Historical provenance, not a claim that native v3 login is integrated. -->
+
 # Upstream provenance
 
 This standalone crate is copied from `rust/atlas-auth-core` in

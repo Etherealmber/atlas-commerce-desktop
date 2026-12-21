@@ -199,6 +199,31 @@ impl LocalStore {
         })
     }
 
+    /// Read and validate a product draft, returning its current revision.
+    /// Missing records and tombstones both return `None`.
+    pub fn get_product(&self, id: &str) -> Result<Option<(i64, LocalProduct)>, StoreError> {
+        let Some(record) = self.get("product", id)? else {
+            return Ok(None);
+        };
+        let Some(document) = record.document else {
+            return Ok(None);
+        };
+        let product: LocalProduct =
+            serde_json::from_str(&document).map_err(|_| StoreError::InvalidRecord)?;
+        product.validate()?;
+        Ok(Some((record.revision, product)))
+    }
+
+    /// Delete an existing product with optimistic concurrency control.
+    /// The tombstone and its journal entry are committed together.
+    pub fn delete_product(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<LocalRecord, StoreError> {
+        self.put("product", id, Some(expected_revision), None)
+    }
+
     /// Validate and atomically save a local product draft and journal entry.
     /// This does not perform a remote mutation or establish a sync contract.
     pub fn put_product(
@@ -338,6 +363,45 @@ mod tests {
             .is_err()
         );
         assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn typed_product_crud_survives_restart_and_detects_conflicts() {
+        let path =
+            std::env::temp_dir().join(format!("atlas-product-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut product = LocalProduct {
+            name: "Example".into(),
+            price_minor: 1200,
+            currency: "MAD".into(),
+        };
+        {
+            let mut store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get_product("p1").unwrap(), None);
+            store.put_product("p1", None, &product).unwrap();
+            product.price_minor = 1250;
+            store.put_product("p1", Some(1), &product).unwrap();
+            assert!(matches!(
+                store.delete_product("p1", 1),
+                Err(StoreError::Conflict)
+            ));
+        }
+        {
+            let mut store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get_product("p1").unwrap(), Some((2, product)));
+            store.delete_product("p1", 2).unwrap();
+            assert_eq!(store.get_product("p1").unwrap(), None);
+            assert_eq!(store.get("product", "p1").unwrap().unwrap().revision, 3);
+            assert_eq!(store.journal_after(0, 10).unwrap().len(), 3);
+        }
+        {
+            let store = LocalStore::open(&path).unwrap();
+            assert_eq!(store.get_product("p1").unwrap(), None);
+            assert_eq!(
+                store.journal_after(0, 10).unwrap().last().unwrap().document,
+                None
+            );
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

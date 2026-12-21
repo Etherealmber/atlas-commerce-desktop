@@ -1,3 +1,5 @@
+> Historical reference at the commit below; recheck the pinned web source and deployed server before using any contract. This is not evidence of offline sync support.
+
 # Inventaire de travail des contrats Worker
 
 Référence : `Etherealmber/atlas-commerce`, commit `e00f186f68204ebeee421943c73f5e6f6d9c89fb`. Cet inventaire **n’est pas un audit complet des schémas** : les déclarations statiques ci-dessous sont un index de navigation, pas une preuve de montage ou d’autorisation. Les routes calculées, les méthodes enregistrées autrement, les conditions et les schémas doivent être vérifiés dans le code avant usage. Les fichiers et numéros de ligne correspondent au commit cité.
