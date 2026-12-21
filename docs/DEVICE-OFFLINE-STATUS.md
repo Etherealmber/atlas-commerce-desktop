@@ -56,6 +56,46 @@ Do not silently fall back to plaintext, a hardcoded key, or an in-memory vault.
 Encrypted backups need explicit user-controlled recovery material; credentials
 and OS-vault entries remain excluded. None of these mechanisms is implemented.
 
+### Proposed file and backup boundary (not implemented)
+
+- Open the storage directory through platform APIs without following symlinks
+  or reparse points, verify ownership and access controls, and keep a trusted
+  directory handle for file operations. On Unix require an owner-only directory
+  and securely create owner-only files; on Windows apply and verify an explicit
+  user-restricted DACL. Reject unsafe existing paths and fail closed. Design
+  for filesystem races, hard links, inherited permissions and filesystem types
+  that cannot enforce the required policy. Test under permissive umasks and
+  inherited ACLs, not only default developer configurations.
+- Include SQLite database, rollback journal, WAL, shared-memory and temporary
+  files in the protection model. Confirm actual SQLite and VFS behavior on all
+  supported platforms; securing just the primary file is insufficient. Do not
+  change the process-wide umask in a multi-threaded application.
+- Use a transaction-consistent SQLite snapshot (e.g. the backup API) rather
+  than copying a live database file. Create the snapshot in a protected staging
+  location, verify it, flush it, and publish it atomically without overwriting
+  an unrelated file. Failures must leave the original store unchanged and not
+  leave readable temporary copies. Define behavior when writes or the app stop
+  at every stage; test concurrent writes and interrupted operations.
+- Treat every restore as untrusted: open read-only in an isolated protected
+  location, enforce resource and version limits, validate the schema and typed
+  records, and check SQLite integrity before promoting it into a closed, clean
+  workspace. Restore must be atomic and recoverable on failure; do not replace
+  an open live database or copy vault entries. Verify journal ordering and
+  conflicts separately; structural integrity is not authenticity.
+- The current generic `put` accepts arbitrary JSON and cannot prove credential
+  exclusion. Backup must not be enabled until a safe, explicit export schema
+  and credential-exclusion policy cover all reachable records and journal
+  snapshots, including deleted records, unknown fields and historical data.
+  Neither encryption nor a successful integrity check guarantees exclusion.
+- Test permission enforcement, snapshot consistency, tampering, malformed and
+  future-version inputs, clean-app restore and credential exclusion on Windows,
+  macOS and Linux. No production guarantee follows from a single platform.
+
+`LocalStore::check_integrity` now runs SQLite's `integrity_check(1)` and has a
+constraint-corruption test. It is only a diagnostic primitive: it does not
+validate provenance, schema safety, permissions, confidentiality or contents,
+and it is not a backup or restore implementation.
+
 ## Security scan investigation
 
 CI run `50667964462` reported `RUSTSEC-2026-0459` in bundled

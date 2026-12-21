@@ -28,6 +28,9 @@ pub enum StoreError {
     /// The caller edited an obsolete revision, or a record already exists.
     #[error("Local record revision conflict")]
     Conflict,
+    /// SQLite reported a structural or constraint integrity failure.
+    #[error("Local database integrity check failed")]
+    Integrity,
     /// SQLite could not complete the operation.
     #[error("Local database error")]
     Database(#[from] rusqlite::Error),
@@ -171,6 +174,22 @@ impl LocalStore {
         }
         tx.commit()?;
         Ok(Self { connection })
+    }
+
+    /// Ask SQLite to check structural and constraint integrity.
+    ///
+    /// This is not authentication, schema validation, credential exclusion,
+    /// or proof that an untrusted database is safe to restore. It does not
+    /// implement backup or establish that file permissions are secure.
+    pub fn check_integrity(&self) -> Result<(), StoreError> {
+        let result: String = self
+            .connection
+            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+        if result == "ok" {
+            Ok(())
+        } else {
+            Err(StoreError::Integrity)
+        }
     }
 
     /// Read a record, including tombstones, without performing network access.
@@ -669,6 +688,26 @@ mod tests {
             Err(StoreError::InvalidRecord)
         ));
         assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn integrity_check_detects_constraint_corruption() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        assert!(store.check_integrity().is_ok());
+        store.put("product", "p1", None, Some("{}")).unwrap();
+        store
+            .connection
+            .pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        store.connection.execute("UPDATE local_records SET revision = -1 WHERE kind = 'product' AND record_id = 'p1'", []).unwrap();
+        store
+            .connection
+            .pragma_update(None, "ignore_check_constraints", false)
+            .unwrap();
+        assert!(matches!(
+            store.check_integrity(),
+            Err(StoreError::Integrity)
+        ));
     }
 
     #[test]
