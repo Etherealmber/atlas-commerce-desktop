@@ -119,6 +119,7 @@ jobs:
           failed=0
           # fmt.log only contains rustfmt diffs: ship the whole file.
           emit_chunks fmt "$LOG_DIR/fmt.log" "" || failed=1
+          emit_chunks check "$LOG_DIR/check.log" '^(error|warning)(\[[[:alnum:]]+\])?:' || failed=1
           emit_chunks clippy-defaut "$LOG_DIR/clippy-default.log" '^(error|warning)(\[[[:alnum:]]+\])?:' || failed=1
           emit_chunks clippy-toutes-features "$LOG_DIR/clippy-all-features.log" '^(error|warning)(\[[[:alnum:]]+\])?:' || failed=1
           emit_chunks rustdoc "$LOG_DIR/doc.log" '^(error|warning)(\[[[:alnum:]]+\])?:' || failed=1
@@ -139,7 +140,7 @@ jobs:
         run: |
           strip() { sed 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null || true; }
           {
-            for pair in "fmt $LOG_DIR/fmt.log" "clippy-defaut $LOG_DIR/clippy-default.log" "clippy-toutes-features $LOG_DIR/clippy-all-features.log" "rustdoc $LOG_DIR/doc.log"; do
+            for pair in "fmt $LOG_DIR/fmt.log" "check $LOG_DIR/check.log" "clippy-defaut $LOG_DIR/clippy-default.log" "clippy-toutes-features $LOG_DIR/clippy-all-features.log" "rustdoc $LOG_DIR/doc.log"; do
               set -- $pair
               echo "## $1"
               echo '```text'

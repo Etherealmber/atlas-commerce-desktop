@@ -64,8 +64,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 # Opening pages in the system browser
 open = "5.3"
 
-# egui 0.36.2 (forked via [patch.crates-io], as every fastframe app does).
-eframe = { version = "0.36.2", default-features = false, features = [
+# egui 0.38.0 (forked via [patch.crates-io], as every fastframe app does).
+eframe = { version = "0.38.0", default-features = false, features = [
     "accesskit",
     "glow",
     "default_fonts",
@@ -74,30 +74,30 @@ eframe = { version = "0.36.2", default-features = false, features = [
     "x11",
     "persistence",
 ] }
-egui = "0.36.2"
+egui = "0.38.0"
 # "http" lets the shared egui_extras loader fetch remote profile pictures
 # (avatar URLs) with its built-in byte cache; reqwest is already a dependency.
-egui_extras = { version = "0.36.2", features = ["image", "svg", "http"] }
+egui_extras = { version = "0.38.0", features = ["image", "svg", "http"] }
 
-# fastframe — every crate on the same git tag, v0.17.2.
-fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-theme = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-log = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-file = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-notifications = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-update = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2", features = ["reqwest"] }
-fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-power = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
-fastframe-desktop = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+# fastframe — every crate on the same git tag, v0.20.0.
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-theme = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-log = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-file = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-notifications = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-update = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0", features = ["reqwest"] }
+fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-power = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-desktop = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 
 [profile.release]
 # Small, fast binaries: sub-second startup, low RAM — no debug symbols in the
@@ -112,22 +112,19 @@ strip = true
 opt-level = 0
 
 [patch.crates-io]
-# crmne/egui apps-0.36.2, shared with ZapFast and Spotifast: egui 0.36.2 with
-# right-to-left run shaping, the busy-loop fix, Wayland frame-callback pacing,
-# and the other desktop fixes listed by Spotifast's Cargo.toml. Every egui
-# crate comes from the same revision so they share one emath and epaint.
-# Drop this once egui releases these changes upstream.
-ecolor = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-eframe = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-egui = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-egui-wgpu = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-egui-winit = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-egui_glow = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-egui_extras = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-emath = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-epaint = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
-epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "6ce633ba5f7f64d19ef6d204f9377da560bb546b" }
+# egui 0.38 fork revision recommended by fastframe v0.20.0; keep all
+# egui crates on the same revision and update the matching winit fork together.
+ecolor = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+eframe = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+egui = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+egui-wgpu = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+egui-winit = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+egui_glow = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+egui_extras = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+emath = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+epaint = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
+epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "f10a3930533697a5eabac28981bf559acd6e1f4a" }
 # crmne/winit apps-0.30: the fork the patched egui-winit is written against
 # (its Wayland clipboard/Occluded APIs do not exist in crates.io winit).
 # Move together with the egui fork, as ZapFast and Spotifast do.
-winit = { git = "https://github.com/crmne/winit", rev = "0bed9dc0a7db02590a279fb8bac795fa39ee6948" }
+winit = { git = "https://github.com/crmne/winit", rev = "87de1de06e4561e7a77a1f05ab337fbaac4adbb9" }
