@@ -220,11 +220,18 @@ mod tests {
     #[test]
     fn unsupported_platforms_fail_closed() {
         let directory = File::open(std::env::current_exe().unwrap()).unwrap();
-        assert_eq!(
-            create_empty_private_file(&directory, SqliteFile::Database)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
+        for kind in [
+            SqliteFile::Database,
+            SqliteFile::RollbackJournal,
+            SqliteFile::Wal,
+            SqliteFile::SharedMemory,
+        ] {
+            assert_eq!(
+                create_empty_private_file(&directory, kind)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
     }
 }

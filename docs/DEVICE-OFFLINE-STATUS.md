@@ -101,10 +101,42 @@ and OS-vault entries remain excluded. None of these mechanisms is implemented.
   future-version inputs, clean-app restore and credential exclusion on Windows,
   macOS and Linux. No production guarantee follows from a single platform.
 
-`LocalStore::check_integrity` now runs SQLite's `integrity_check(1)` and has a
-constraint-corruption test. It is only a diagnostic primitive: it does not
-validate provenance, schema safety, permissions, confidentiality or contents,
-and it is not a backup or restore implementation.
+`LocalStore::check_integrity` runs SQLite's `integrity_check(1)` and has a
+constraint-corruption test. It does not validate provenance, schema safety,
+permissions, confidentiality or contents.
+
+An isolated `export_display_preferences_snapshot` reconstructs only strictly
+typed theme, language and reduced-motion values in a fresh in-memory database,
+uses SQLite's online backup API to snapshot that database, checks integrity,
+and returns unencrypted bytes. It never copies the original database pages,
+free-text records, account records, vault entries or journal. Tests open these
+bytes in a separate in-memory connection; this is not a clean-app restore or
+an export of inventory, clients, invoices, or pending changes. Generic JSON and
+historical journal data cannot yet be proven credential-free, so a full backup
+remains prohibited. No file is written or app UI connected by this primitive.
+
+### SQLite sidecar and Windows implementation plan
+
+1. Create/open an application-owned private directory using descriptor/handle-
+   based operations and verify all path components, ownership, filesystem
+   support and ACLs before opening SQLite. Keep the verified directory handle
+   alive. `LocalStore::open` currently does none of this; keep it isolated.
+2. Audit SQLite's chosen VFS on Linux, macOS and Windows. Implement or select
+   a VFS that creates the main DB, rollback journal, WAL, shared-memory files,
+   temp files and backups relative to the verified directory with exclusive,
+   no-follow semantics, restrictive permissions and correct SQLite locking.
+   Verify actual OS-created file ownership, modes and ACLs; do not precreate
+   SQLite-managed sidecars or assume they inherit the main file's protection.
+3. On Windows, create files with an explicit protected DACL limited to the
+   intended user, reject reparse-point and hard-link substitution, verify the
+   owner and effective access, and test inherited ACEs, existing files and race
+   cases. The existing Windows helper remains `Unsupported`; no ACLs are
+   currently applied or verified.
+4. Test WAL, rollback, checkpoint, concurrent access and crash recovery on
+   each supported OS under permissive umask/inherited ACLs and during directory
+   substitution attempts. Reject unsupported filesystems. Only after those
+   checks, a secure export destination, encryption and recovery design may the
+   helper be considered for integration; never fall back silently to plaintext.
 
 ## Security scan investigation
 

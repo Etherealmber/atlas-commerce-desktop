@@ -20,7 +20,7 @@ uuid.workspace = true
 url.workspace = true
 chrono.workspace = true
 tokio.workspace = true
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.41.1", features = ["backup", "bundled", "serialize"] }
 fastframe-dirs.workspace = true
 fastframe-file.workspace = true
 fastframe-log.workspace = true

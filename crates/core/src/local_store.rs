@@ -31,6 +31,9 @@ pub enum StoreError {
     /// SQLite reported a structural or constraint integrity failure.
     #[error("Local database integrity check failed")]
     Integrity,
+    /// The bounded in-memory snapshot could not complete immediately.
+    #[error("Local snapshot could not complete")]
+    SnapshotIncomplete,
     /// SQLite could not complete the operation.
     #[error("Local database error")]
     Database(#[from] rusqlite::Error),
@@ -371,6 +374,65 @@ impl LocalStore {
         self.put("preferences", "display", Some(expected_revision), None)
     }
 
+    /// Produce an in-memory SQLite snapshot containing only display preferences.
+    ///
+    /// This is not a full backup or an app restore format. Product and client
+    /// records, generic JSON, tombstones, the journal, vault entries, credentials,
+    /// and account data are excluded by reconstructing the snapshot from a
+    /// strict enum-and-boolean allowlist, not by copying the source database.
+    /// The resulting bytes are not encrypted and must not be written to disk
+    /// until a secure destination and backup policy are implemented.
+    pub fn export_display_preferences_snapshot(&self) -> Result<Vec<u8>, StoreError> {
+        // Hold a read transaction across integrity checking and extraction so
+        // both observe the same committed source state.
+        let tx = self.connection.unchecked_transaction()?;
+        self.check_integrity()?;
+        let preferences = self.get_preferences()?.map(|(_, value)| value);
+        tx.commit()?;
+
+        // A fresh in-memory schema guarantees no source pages or journal bytes
+        // survive in the exported file, including old or deleted records.
+        let source = Connection::open_in_memory()?;
+        source.execute_batch(
+            "PRAGMA temp_store = MEMORY;
+            CREATE TABLE display_preferences (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                theme TEXT NOT NULL CHECK(theme IN ('system', 'light', 'dark')),
+                language TEXT NOT NULL CHECK(language IN ('fr', 'en')),
+                reduced_motion INTEGER NOT NULL CHECK(reduced_motion IN (0, 1))
+            );
+            PRAGMA user_version = 1;",
+        )?;
+        if let Some(preferences) = preferences {
+            let theme = match preferences.theme {
+                LocalTheme::System => "system",
+                LocalTheme::Light => "light",
+                LocalTheme::Dark => "dark",
+            };
+            let language = match preferences.language {
+                LocalLanguage::French => "fr",
+                LocalLanguage::English => "en",
+            };
+            source.execute(
+                "INSERT INTO display_preferences VALUES (1, ?1, ?2, ?3)",
+                params![theme, language, preferences.reduced_motion],
+            )?;
+        }
+        let mut destination = Connection::open_in_memory()?;
+        {
+            let backup = rusqlite::backup::Backup::new(&source, &mut destination)?;
+            if !matches!(backup.step(-1)?, rusqlite::backup::StepResult::Done) {
+                return Err(StoreError::SnapshotIncomplete);
+            }
+        }
+        let result: String =
+            destination.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+        if result != "ok" {
+            return Err(StoreError::Integrity);
+        }
+        Ok(destination.serialize(rusqlite::MAIN_DB)?.to_vec())
+    }
+
     /// Read a bounded page of journal entries in commit order.
     pub fn journal_after(
         &self,
@@ -688,6 +750,139 @@ mod tests {
             Err(StoreError::InvalidRecord)
         ));
         assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+    }
+
+    fn open_preferences_snapshot(bytes: &[u8]) -> Connection {
+        let mut restored = Connection::open_in_memory().unwrap();
+        restored
+            .deserialize_read_exact(rusqlite::MAIN_DB, bytes, bytes.len(), true)
+            .unwrap();
+        let integrity: String = restored
+            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        restored
+    }
+
+    #[test]
+    fn empty_preferences_snapshot_restores_without_creating_demo_data() {
+        let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let bytes = store.export_display_preferences_snapshot().unwrap();
+        let restored = open_preferences_snapshot(&bytes);
+        let count: i64 = restored
+            .query_row("SELECT count(*) FROM display_preferences", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        let tables: Vec<String> = restored
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(tables, vec!["display_preferences"]);
+    }
+
+    #[test]
+    fn populated_snapshot_contains_only_allowlisted_preferences() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        store
+            .put(
+                "unknown",
+                "sensitive-record",
+                None,
+                Some(r#"{"unknown":"private-fixture-marker-3927"}"#),
+            )
+            .unwrap();
+        store
+            .put(
+                "client",
+                "c1",
+                None,
+                Some(r#"{"name":"excluded-person-fixture-2719"}"#),
+            )
+            .unwrap();
+        let preferences = LocalPreferences {
+            theme: LocalTheme::Dark,
+            language: LocalLanguage::English,
+            reduced_motion: true,
+        };
+        store.put_preferences(None, &preferences).unwrap();
+        let snapshot = store.export_display_preferences_snapshot().unwrap();
+        for excluded in [
+            "private-fixture-marker-3927",
+            "excluded-person-fixture-2719",
+            "mutation_journal",
+            "sensitive-record",
+        ] {
+            assert!(
+                !snapshot
+                    .windows(excluded.len())
+                    .any(|window| window == excluded.as_bytes())
+            );
+        }
+        let restored = open_preferences_snapshot(&snapshot);
+        let row: (String, String, bool) = restored
+            .query_row(
+                "SELECT theme, language, reduced_motion FROM display_preferences",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("dark".into(), "en".into(), true));
+        assert!(restored.prepare("SELECT * FROM local_records").is_err());
+        store.delete_preferences(1).unwrap();
+        let after_delete = store.export_display_preferences_snapshot().unwrap();
+        let empty = open_preferences_snapshot(&after_delete);
+        let count: i64 = empty
+            .query_row("SELECT count(*) FROM display_preferences", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        let original: i64 = restored
+            .query_row("SELECT count(*) FROM display_preferences", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(original, 1);
+    }
+
+    #[test]
+    fn snapshot_refuses_invalid_preferences_and_corrupt_source() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        store
+            .put(
+                "preferences",
+                "display",
+                None,
+                Some(
+                    r#"{"theme":"dark","language":"en","reduced_motion":false,"extra":"fixture"}"#,
+                ),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.export_display_preferences_snapshot(),
+            Err(StoreError::InvalidRecord)
+        ));
+        store
+            .connection
+            .pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        store
+            .connection
+            .execute("UPDATE local_records SET revision = -1", [])
+            .unwrap();
+        store
+            .connection
+            .pragma_update(None, "ignore_check_constraints", false)
+            .unwrap();
+        assert!(matches!(
+            store.export_display_preferences_snapshot(),
+            Err(StoreError::Integrity)
+        ));
     }
 
     #[test]
