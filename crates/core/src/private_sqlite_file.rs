@@ -17,7 +17,7 @@ pub enum SqliteFile {
     SharedMemory,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl SqliteFile {
     fn name(self) -> &'static str {
         match self {
@@ -32,9 +32,10 @@ impl SqliteFile {
 /// Exclusively create an empty owner-only file relative to a trusted directory
 /// handle. Existing files and symlinks are rejected, never opened or modified.
 ///
-/// Linux checks that the opened directory is owned by the effective user and
+/// Linux and macOS check that the opened directory is owned by the effective user and
 /// has mode 0700, then uses `openat` with `O_EXCL` and `O_NOFOLLOW`, without a
-/// process-wide umask change. The caller must maintain exclusive control of the
+/// process-wide umask change. On macOS, extended ACLs on the directory and
+/// created file are rejected. The caller must maintain exclusive control of the
 /// directory and its handle. This does not validate how the handle was opened,
 /// protect against the same user or privileged processes, secure SQLite-created
 /// sidecars, enforce encryption, or make the local store production-ready.
@@ -43,7 +44,7 @@ pub fn create_empty_private_file(directory: &File, kind: SqliteFile) -> io::Resu
     create_impl(directory, kind)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn create_impl(directory: &File, kind: SqliteFile) -> io::Result<File> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -57,6 +58,8 @@ fn create_impl(directory: &File, kind: SqliteFile) -> io::Result<File> {
             "private directory required",
         ));
     }
+    #[cfg(target_os = "macos")]
+    reject_extended_acl(directory)?;
     let fd = rustix::fs::openat(
         directory,
         kind.name(),
@@ -68,6 +71,8 @@ fn create_impl(directory: &File, kind: SqliteFile) -> io::Result<File> {
         rustix::fs::Mode::from_raw_mode(0o600),
     )?;
     let file = File::from(fd);
+    #[cfg(target_os = "macos")]
+    reject_extended_acl(&file)?;
     // An unusually restrictive umask may have removed owner bits. Changing
     // permissions via the file descriptor never follows a path or symlink.
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -85,7 +90,24 @@ fn create_impl(directory: &File, kind: SqliteFile) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn reject_extended_acl(file: &File) -> io::Result<()> {
+    use std::os::fd::AsFd;
+
+    // ACLs may grant access independently of the POSIX mode bits. Reject all
+    // extended entries rather than attempting to interpret allow/deny order.
+    let entries = exacl::getfacl(file.as_fd(), Some(exacl::AclOption::NATIVE_ID))?;
+    if entries.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "extended ACL not permitted",
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn create_impl(_directory: &File, _kind: SqliteFile) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -93,10 +115,43 @@ fn create_impl(_directory: &File, _kind: SqliteFile) -> io::Result<File> {
     ))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rejects_extended_acls_on_directory_and_file() {
+        use std::os::fd::AsFd;
+
+        let root = std::env::temp_dir().join(format!("atlas-acl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = File::open(&root).unwrap();
+        let uid = rustix::process::geteuid().as_raw().to_string();
+        let entry =
+            exacl::AclEntry::allow_user(&uid, exacl::Perm::READ, Some(exacl::Flag::FILE_INHERIT));
+        exacl::setfacl(directory.as_fd(), &[entry], None).unwrap();
+        assert_eq!(
+            create_empty_private_file(&directory, SqliteFile::Database)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!root.join("atlas.sqlite").exists());
+        exacl::setfacl(directory.as_fd(), &[], None).unwrap();
+        let file = create_empty_private_file(&directory, SqliteFile::Database).unwrap();
+        let entry = exacl::AclEntry::allow_user(&uid, exacl::Perm::READ, None);
+        exacl::setfacl(file.as_fd(), &[entry], None).unwrap();
+        assert_eq!(
+            reject_extended_acl(&file).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop(file);
+        drop(directory);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn creates_fixed_files_private_and_refuses_existing_or_unsafe_paths() {
@@ -138,7 +193,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
 mod tests {
     use super::*;
 

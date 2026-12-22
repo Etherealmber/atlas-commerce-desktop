@@ -45,14 +45,15 @@ including the database and sidecars. Fail closed if protection cannot be
 established; do not rely on a process-wide umask or a best-effort chmod. The
 current `LocalStore::open` does **not** enforce those guarantees.
 
-An isolated Linux-only `private_sqlite_file` helper can exclusively create
-empty, fixed-name files with mode 0600 relative to a caller-provided directory
-handle after checking owner and mode 0700. It uses descriptor-relative creation
-and refuses existing entries; macOS and Windows return unsupported. It does
-not open or validate the directory path, is not used by `LocalStore`, and does
-not control SQLite-created journal/WAL/shared-memory files. Never precreate
-sidecars for a live SQLite database. Its existence does not satisfy the
-cross-platform file protection requirement or make plaintext data safe.
+An isolated `private_sqlite_file` helper on Linux and macOS can exclusively
+create empty, fixed-name files with mode 0600 relative to a caller-provided
+directory handle after checking owner and mode 0700. It uses descriptor-relative
+creation and refuses existing entries. On macOS it also rejects extended ACLs
+on the directory and created file; Windows remains unsupported. It does not
+open or validate the directory path, is not used by `LocalStore`, and does not
+control SQLite-created journal/WAL/shared-memory files. Never precreate sidecars
+for a live SQLite database. This does not satisfy the cross-platform file
+protection requirement or make plaintext data safe.
 
 A production encryption design must use authenticated encryption with keys
 created on-device and wrapped by the existing OS credential vault, never stored
