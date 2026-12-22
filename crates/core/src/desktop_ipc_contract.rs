@@ -11,7 +11,8 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// Limit parsing before deserialization; the host must impose its own limits too.
 pub const MAX_REQUEST_BYTES: usize = 4096;
 
-/// Non-secret placeholder operations; neither is currently implemented.
+/// Non-secret placeholder operations; none is currently implemented.
+/// The pinned web frontend does not currently send these IPC messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestKind {
@@ -19,6 +20,10 @@ pub enum RequestKind {
     GetCapabilities,
     /// Ask for non-secret display preferences.
     GetDisplayPreferences,
+    /// Ask a future host to initiate login; no credentials are carried here.
+    BeginLogin,
+    /// Ask a future host about session status; no token is returned here.
+    GetSessionStatus,
 }
 
 /// A request envelope with no arbitrary data, credentials, or file paths.
@@ -96,6 +101,8 @@ mod tests {
         for operation in [
             RequestKind::GetCapabilities,
             RequestKind::GetDisplayPreferences,
+            RequestKind::BeginLogin,
+            RequestKind::GetSessionStatus,
         ] {
             let request = Request {
                 version: PROTOCOL_VERSION,
@@ -119,6 +126,8 @@ mod tests {
         for input in [
             r#"{"version":1,"id":1,"operation":"get_capabilities","token":"fixture"}"#,
             r#"{"version":1,"id":1,"operation":"write_credentials"}"#,
+            r#"{"version":1,"id":1,"operation":"begin_login","password":"fixture"}"#,
+            r#"{"version":1,"id":1,"operation":"get_session_status","access_token":"fixture"}"#,
             r#"{"version":1,"id":1,"operation":{"get_capabilities":{}}}"#,
             "not json",
         ] {

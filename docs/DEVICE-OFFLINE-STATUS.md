@@ -39,12 +39,14 @@ same bundle is the intended way to preserve UI behavior, not evidence of 100%
 parity until packaged platform behavior and interactions are measured. The
 existing egui application remains the fallback.
 
-`desktop_ipc_contract` is a provisional, bounded Rust-only envelope with two
-placeholder requests and an unsupported response. It performs no origin or
-frame validation and is not connected to a WebView or backend. The pinned
-frontend does not implement this contract; integration requires a jointly
-versioned frontend change, strict origin/CSP and authorization, not an assumption
-that these placeholder names match its current behavior.
+`desktop_ipc_contract` is a provisional, bounded Rust-only envelope with
+placeholder capability, preferences, begin-login and session-status requests;
+every operation returns unsupported. Login and session placeholders carry no
+credentials or token. It performs no origin or frame validation and is not
+connected to a WebView or backend. The pinned frontend uses its existing web
+authentication flow and does not implement this IPC contract; integration
+requires a jointly versioned frontend change, strict origin/CSP and
+authorization. The placeholders do not constitute a working login round trip.
 
 ## Storage threat model and encryption boundary
 
@@ -95,11 +97,13 @@ and OS-vault entries remain excluded. None of these mechanisms is implemented.
 `encrypted_store_boundary` defines an opaque future vault-key interface and an
 unsupported backend that fails without opening files or requesting keys. It is
 not an encryption implementation or vault integration. The existing generic
-plaintext `LocalStore::put` and free-text typed fields can accept arbitrary
-strings, so this boundary **does not enforce credential exclusion** if callers
-use that API directly. Keep it disconnected; no new IPC or encrypted-store
-interface accepts credential payloads, and credentials must remain in the OS
-vault.
+plaintext `LocalStore::put` rejects a small denylist of credential-shaped JSON
+object keys and record kinds, recursively including nested arrays and objects.
+This is only an accidental-misuse guard: free-text values, IDs, encoded data,
+unknown keys and records or journals already on disk can still contain secrets.
+It does **not enforce credential exclusion**. Keep the store disconnected; no
+new IPC or encrypted-store interface accepts credential payloads, and
+credentials must remain in the OS vault.
 
 ### Proposed file and backup boundary (not implemented)
 
@@ -127,8 +131,8 @@ vault.
   workspace. Restore must be atomic and recoverable on failure; do not replace
   an open live database or copy vault entries. Verify journal ordering and
   conflicts separately; structural integrity is not authenticity.
-- The current generic `put` accepts arbitrary JSON and cannot prove credential
-  exclusion. Backup must not be enabled until a safe, explicit export schema
+- The current generic `put` accepts JSON after a narrow field-name denylist and
+  cannot prove credential exclusion. Backup must not be enabled until a safe, explicit export schema
   and credential-exclusion policy cover all reachable records and journal
   snapshots, including deleted records, unknown fields and historical data.
   Neither encryption nor a successful integrity check guarantees exclusion.

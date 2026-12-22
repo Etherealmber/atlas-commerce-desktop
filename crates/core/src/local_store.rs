@@ -225,6 +225,11 @@ impl LocalStore {
     /// Atomically commit a record and its journal entry. `expected_revision`
     /// is `None` for creation and `Some` for updates or deletion. A `None`
     /// document writes a tombstone, preserving deletion across restarts.
+    ///
+    /// An advisory denylist rejects obvious credential-shaped object keys and
+    /// record kinds. It cannot detect secrets in arbitrary values, names,
+    /// encodings, unknown field names, historical rows or the existing journal.
+    /// Never use this plaintext store for credentials, even when accepted.
     pub fn put(
         &mut self,
         kind: &str,
@@ -234,9 +239,12 @@ impl LocalStore {
     ) -> Result<LocalRecord, StoreError> {
         validate_key(kind, id)?;
         if let Some(value) = document {
-            if value.len() > MAX_DOCUMENT_BYTES
-                || serde_json::from_str::<serde_json::Value>(value).is_err()
-            {
+            if value.len() > MAX_DOCUMENT_BYTES || credential_shaped_key(kind) {
+                return Err(StoreError::InvalidRecord);
+            }
+            let parsed = serde_json::from_str::<serde_json::Value>(value)
+                .map_err(|_| StoreError::InvalidRecord)?;
+            if contains_credential_key(&parsed) {
                 return Err(StoreError::InvalidRecord);
             }
         } else if expected_revision.is_none() {
@@ -539,6 +547,52 @@ impl LocalStore {
     }
 }
 
+// These exact normalized names are an accidental-misuse guard, not a secret
+// classifier: do not infer that other names or arbitrary text are safe.
+fn credential_shaped_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "password"
+            | "passwords"
+            | "passwordhash"
+            | "passwd"
+            | "passphrase"
+            | "token"
+            | "tokens"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "sessiontoken"
+            | "authtoken"
+            | "bearertoken"
+            | "authorization"
+            | "apikey"
+            | "apikeys"
+            | "secret"
+            | "secrets"
+            | "clientsecret"
+            | "sessionsecret"
+            | "privatekey"
+            | "credential"
+            | "credentials"
+    )
+}
+
+fn contains_credential_key(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| credential_shaped_key(key) || contains_credential_key(value)),
+        serde_json::Value::Array(values) => values.iter().any(contains_credential_key),
+        _ => false,
+    }
+}
+
 fn validate_key(kind: &str, id: &str) -> Result<(), StoreError> {
     if kind.is_empty()
         || kind.len() > 64
@@ -555,6 +609,58 @@ fn validate_key(kind: &str, id: &str) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_writes_reject_credential_fields_without_mutating_records_or_journal() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let initial = store
+            .put("product", "p1", None, Some(r#"{"name":"Example"}"#))
+            .unwrap();
+        for document in [
+            r#"{"password":"fixture"}"#,
+            r#"{"nested":[{"Access-Token":"fixture"}]}"#,
+            r#"{"nested":{"API_key":"fixture"}}"#,
+            r#"{"Client Secret":null}"#,
+            r#"{"sessionSecret":"fixture"}"#,
+            r#"[{"authorization":"fixture"}]"#,
+            r#"{"private_key":"fixture"}"#,
+            r#"{"password_hash":"fixture"}"#,
+            r#"{"credentials":{}}"#,
+        ] {
+            assert!(matches!(
+                store.put("product", "p1", Some(1), Some(document)),
+                Err(StoreError::InvalidRecord)
+            ));
+        }
+        assert!(matches!(
+            store.put("access_token", "p2", None, Some("{}")),
+            Err(StoreError::InvalidRecord)
+        ));
+        assert_eq!(store.get("product", "p1").unwrap().unwrap(), initial);
+        assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+        assert!(store.get("access_token", "p2").unwrap().is_none());
+        // Ordinary business fields and values remain accepted. This is not
+        // evidence that free text or unknown field names are credential-free.
+        store
+            .put(
+                "product",
+                "p1",
+                Some(1),
+                Some(r#"{"name":"Token display","key_count":3,"session_length":2}"#),
+            )
+            .unwrap();
+        store.put("product", "p1", Some(2), None).unwrap();
+        assert_eq!(store.journal_after(0, 10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn credential_guard_does_not_prevent_deleting_legacy_records() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        store.connection.execute("INSERT INTO local_records(kind,record_id,revision,document) VALUES ('token','old',1,'{}')", []).unwrap();
+        let tombstone = store.put("token", "old", Some(1), None).unwrap();
+        assert_eq!(tombstone.document, None);
+        assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+    }
 
     #[test]
     fn edits_are_atomic_conflict_checked_and_append_only() {
@@ -888,7 +994,7 @@ mod tests {
                 "unknown",
                 "deleted-record",
                 None,
-                Some(r#"{"secret":"deleted-fixture-marker-9241"}"#),
+                Some(r#"{"note":"deleted-fixture-marker-9241"}"#),
             )
             .unwrap();
         store
