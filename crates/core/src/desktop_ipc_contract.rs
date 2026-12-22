@@ -1,0 +1,139 @@
+//! Provisional, disconnected desktop IPC types.
+//!
+//! The pinned web app does not yet implement this contract. No transport,
+//! WebView, origin validation, authorization, dispatcher to storage or vault,
+//! or frontend compatibility is provided by this module.
+
+use serde::{Deserialize, Serialize};
+
+/// Experimental protocol revision, not yet negotiated with the web app.
+pub const PROTOCOL_VERSION: u16 = 1;
+/// Limit parsing before deserialization; the host must impose its own limits too.
+pub const MAX_REQUEST_BYTES: usize = 4096;
+
+/// Non-secret placeholder operations; neither is currently implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    /// Ask what a future host supports.
+    GetCapabilities,
+    /// Ask for non-secret display preferences.
+    GetDisplayPreferences,
+}
+
+/// A request envelope with no arbitrary data, credentials, or file paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    /// Protocol revision requested by the frontend.
+    pub version: u16,
+    /// Caller-supplied correlation number, not an authorization token.
+    pub id: u64,
+    /// One explicitly enumerated operation.
+    pub operation: RequestKind,
+}
+
+/// Placeholder result. No request currently reaches any backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseStatus {
+    /// The requested operation has not been implemented.
+    Unsupported,
+}
+
+/// A response containing only a correlation number and a generic status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    /// Protocol revision of this placeholder response.
+    pub version: u16,
+    /// Correlation number copied from the request.
+    pub id: u64,
+    /// Generic response without sensitive diagnostic details.
+    pub status: ResponseStatus,
+}
+
+/// Parse errors deliberately omit untrusted input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ContractError {
+    /// Message is too large, malformed, or contains an unsupported operation.
+    #[error("invalid IPC request")]
+    InvalidRequest,
+    /// The requested version has not been defined.
+    #[error("unsupported IPC version")]
+    UnsupportedVersion,
+}
+
+/// Parse the experimental envelope only. This is not an origin or frame check.
+pub fn parse_request(bytes: &[u8]) -> Result<Request, ContractError> {
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(ContractError::InvalidRequest);
+    }
+    let request: Request =
+        serde_json::from_slice(bytes).map_err(|_| ContractError::InvalidRequest)?;
+    if request.version != PROTOCOL_VERSION {
+        return Err(ContractError::UnsupportedVersion);
+    }
+    Ok(request)
+}
+
+/// Return a fail-closed placeholder; this does not dispatch to any backend.
+#[must_use]
+pub fn unsupported_response(request: &Request) -> Response {
+    Response {
+        version: PROTOCOL_VERSION,
+        id: request.id,
+        status: ResponseStatus::Unsupported,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_round_trip_and_fail_closed_response() {
+        for operation in [
+            RequestKind::GetCapabilities,
+            RequestKind::GetDisplayPreferences,
+        ] {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: 7,
+                operation,
+            };
+            let parsed = parse_request(&serde_json::to_vec(&request).unwrap()).unwrap();
+            assert_eq!(parsed, request);
+            let response = unsupported_response(&parsed);
+            assert_eq!(response.status, ResponseStatus::Unsupported);
+            assert_eq!(
+                serde_json::from_slice::<Response>(&serde_json::to_vec(&response).unwrap())
+                    .unwrap(),
+                response
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_extra_fields_unknown_operations_versions_and_oversized_payloads() {
+        for input in [
+            r#"{"version":1,"id":1,"operation":"get_capabilities","token":"fixture"}"#,
+            r#"{"version":1,"id":1,"operation":"write_credentials"}"#,
+            r#"{"version":1,"id":1,"operation":{"get_capabilities":{}}}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                parse_request(input.as_bytes()),
+                Err(ContractError::InvalidRequest)
+            );
+        }
+        assert_eq!(
+            parse_request(br#"{"version":2,"id":1,"operation":"get_capabilities"}"#),
+            Err(ContractError::UnsupportedVersion)
+        );
+        assert_eq!(
+            parse_request(&vec![b' '; MAX_REQUEST_BYTES + 1]),
+            Err(ContractError::InvalidRequest)
+        );
+    }
+}

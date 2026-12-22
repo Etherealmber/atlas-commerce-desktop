@@ -173,6 +173,117 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // Test-only harness: the test exclusively owns its random temporary
+    // directory. Path checks followed by SQLite's path-based open are NOT
+    // race-safe and must never be used as an application startup boundary.
+    fn initialize_test_store(root: &std::path::Path) -> io::Result<()> {
+        let directory = File::open(root)?;
+        for kind in [
+            SqliteFile::RollbackJournal,
+            SqliteFile::Wal,
+            SqliteFile::SharedMemory,
+        ] {
+            match std::fs::symlink_metadata(root.join(kind.name())) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "sidecar exists",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let database = create_empty_private_file(&directory, SqliteFile::Database)?;
+        drop(database);
+        let store = crate::local_store::LocalStore::open(&root.join(SqliteFile::Database.name()))
+            .map_err(io::Error::other)?;
+        store.check_integrity().map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    fn test_root() -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("atlas-sqlite-harness-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        root
+    }
+
+    fn assert_test_file_private(path: &std::path::Path) {
+        let file = File::open(path).unwrap();
+        let meta = file.metadata().unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        #[cfg(target_os = "macos")]
+        reject_extended_acl(&file).unwrap();
+    }
+
+    #[test]
+    fn controlled_sqlite_harness_observes_wal_shm_and_rollback_journal() {
+        for wal in [false, true] {
+            let root = test_root();
+            initialize_test_store(&root).unwrap();
+            let database = root.join(SqliteFile::Database.name());
+            assert_test_file_private(&database);
+            let connection = rusqlite::Connection::open_with_flags(
+                &database,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .unwrap();
+            if wal {
+                let mode: String = connection
+                    .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+            }
+            connection.execute_batch("BEGIN IMMEDIATE; INSERT INTO local_records(kind,record_id,revision,document) VALUES('test','fixture',1,'{}');").unwrap();
+            if wal {
+                assert_test_file_private(&root.join(SqliteFile::Wal.name()));
+                assert_test_file_private(&root.join(SqliteFile::SharedMemory.name()));
+            } else {
+                assert_test_file_private(&root.join(SqliteFile::RollbackJournal.name()));
+            }
+            connection.execute_batch("ROLLBACK").unwrap();
+            let count: i64 = connection
+                .query_row("SELECT count(*) FROM local_records", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+            drop(connection);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn controlled_sqlite_harness_rejects_existing_names_before_opening() {
+        for kind in [
+            SqliteFile::Database,
+            SqliteFile::RollbackJournal,
+            SqliteFile::Wal,
+            SqliteFile::SharedMemory,
+        ] {
+            for link in [false, true] {
+                let root = test_root();
+                let target = root.join("target");
+                std::fs::write(&target, b"unchanged").unwrap();
+                let path = root.join(kind.name());
+                if link {
+                    symlink(&target, &path).unwrap();
+                } else {
+                    std::fs::write(&path, b"existing").unwrap();
+                }
+                assert!(initialize_test_store(&root).is_err());
+                assert_eq!(std::fs::read(&target).unwrap(), b"unchanged");
+                if !matches!(kind, SqliteFile::Database) {
+                    assert!(!root.join(SqliteFile::Database.name()).exists());
+                }
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn each_fixed_name_rejects_existing_links_without_touching_target() {
         use std::io::Read;

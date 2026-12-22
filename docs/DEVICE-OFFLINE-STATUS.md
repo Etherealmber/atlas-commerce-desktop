@@ -39,6 +39,13 @@ same bundle is the intended way to preserve UI behavior, not evidence of 100%
 parity until packaged platform behavior and interactions are measured. The
 existing egui application remains the fallback.
 
+`desktop_ipc_contract` is a provisional, bounded Rust-only envelope with two
+placeholder requests and an unsupported response. It performs no origin or
+frame validation and is not connected to a WebView or backend. The pinned
+frontend does not implement this contract; integration requires a jointly
+versioned frontend change, strict origin/CSP and authorization, not an assumption
+that these placeholder names match its current behavior.
+
 ## Storage threat model and encryption boundary
 
 The current SQLite database contains plaintext business records and journal
@@ -65,8 +72,14 @@ open or validate the directory path, is not used by `LocalStore`, and does not
 control SQLite-created journal/WAL/shared-memory files. An isolated test checks
 that pre-existing symlinks and hard links at each fixed name are rejected without
 modifying their target; it does not test SQLite's creation or recovery lifecycle.
-Never precreate sidecars for a live SQLite database. This does not satisfy the cross-platform file
-protection requirement or make plaintext data safe.
+A Unix-only test harness now creates a private empty main file, checks that
+sidecar names are absent, opens an isolated test store, and observes WAL, SHM
+and rollback-journal files during transactions. It also rejects pre-existing
+names and symlinks before opening. The test exclusively owns its temporary
+folder: its path-based check/open sequence is raceable and is **not** a secure
+startup mechanism or a VFS. It neither secures real sidecars nor verifies crash
+recovery. Never precreate sidecars for a live SQLite database. This does not
+satisfy cross-platform protection or make plaintext data safe.
 
 A production encryption design must use authenticated encryption with keys
 created on-device and wrapped by the existing OS credential vault, never stored
@@ -78,6 +91,15 @@ account/server isolation, integrity verification and restore to a new device.
 Do not silently fall back to plaintext, a hardcoded key, or an in-memory vault.
 Encrypted backups need explicit user-controlled recovery material; credentials
 and OS-vault entries remain excluded. None of these mechanisms is implemented.
+
+`encrypted_store_boundary` defines an opaque future vault-key interface and an
+unsupported backend that fails without opening files or requesting keys. It is
+not an encryption implementation or vault integration. The existing generic
+plaintext `LocalStore::put` and free-text typed fields can accept arbitrary
+strings, so this boundary **does not enforce credential exclusion** if callers
+use that API directly. Keep it disconnected; no new IPC or encrypted-store
+interface accepts credential payloads, and credentials must remain in the OS
+vault.
 
 ### Proposed file and backup boundary (not implemented)
 
@@ -148,7 +170,11 @@ remains prohibited. No file is written or app UI connected by this primitive.
    intended user, reject reparse-point and hard-link substitution, verify the
    owner and effective access, and test inherited ACEs, existing files and race
    cases. The existing Windows helper remains `Unsupported`; no ACLs are
-   currently applied or verified.
+   currently applied or verified. Rust's standard library alone does not expose
+   the needed protected-DACL, owner/SID, reparse-safe creation and effective
+   access checks. A reviewed Win32 binding and Windows-specific implementation
+   and tests for inherited ACEs, owner, substitution, hard links and access are
+   needed; merely setting a Windows file attribute is not an ACL substitute.
 4. Test WAL, rollback, checkpoint, concurrent access and crash recovery on
    each supported OS under permissive umask/inherited ACLs and during directory
    substitution attempts. Reject unsupported filesystems. Only after those

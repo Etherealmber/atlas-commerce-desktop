@@ -6,9 +6,11 @@
 //! no network client live here, so every module is unit-testable headless.
 
 pub mod deep_link;
+pub mod desktop_ipc_contract;
 pub mod desktop_update;
 pub mod device;
 pub mod dirs;
+pub mod encrypted_store_boundary;
 pub mod format;
 pub mod jobs;
 pub mod local_store;
