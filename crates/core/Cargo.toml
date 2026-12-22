@@ -30,7 +30,7 @@ keyring = { version = "3.6.3", default-features = false, features = ["apple-nati
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 exacl = "0.13"
 
 [dev-dependencies]

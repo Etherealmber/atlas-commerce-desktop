@@ -92,19 +92,34 @@ fn create_impl(directory: &File, kind: SqliteFile) -> io::Result<File> {
 
 #[cfg(target_os = "macos")]
 fn reject_extended_acl(file: &File) -> io::Result<()> {
-    use std::os::fd::AsFd;
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::AsRawFd;
 
-    // ACLs may grant access independently of the POSIX mode bits. Reject all
-    // extended entries rather than attempting to interpret allow/deny order.
-    let entries = exacl::getfacl(file.as_fd(), Some(exacl::AclOption::NATIVE_ID))?;
-    if entries.is_empty() {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "extended ACL not permitted",
-        ))
+    // Darwin's sys/acl.h defines ACL_TYPE_EXTENDED as 0x100. Access is by
+    // descriptor, so a path replacement cannot redirect the ACL check.
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> c_int;
     }
+    // SAFETY: the File owns a live descriptor; 0x100 is ACL_TYPE_EXTENDED.
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), 0x100) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        // Darwin returns ENOENT for an existing object without an ACL. All
+        // other errors, including unsupported ACL retrieval, fail closed.
+        return if error.raw_os_error() == Some(rustix::io::Errno::NOENT.raw_os_error()) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: a non-null ACL from acl_get_fd_np is released exactly once.
+    unsafe { acl_free(acl) };
+    // Reject even an empty explicit ACL: don't guess its future semantics.
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "extended ACL not permitted",
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -123,8 +138,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn rejects_extended_acls_on_directory_and_file() {
-        use std::os::fd::AsFd;
-
         let root = std::env::temp_dir().join(format!("atlas-acl-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -132,7 +145,7 @@ mod tests {
         let uid = rustix::process::geteuid().as_raw().to_string();
         let entry =
             exacl::AclEntry::allow_user(&uid, exacl::Perm::READ, Some(exacl::Flag::FILE_INHERIT));
-        exacl::setfacl(directory.as_fd(), &[entry], None).unwrap();
+        exacl::setfacl(&[&root], &[entry], None).unwrap();
         assert_eq!(
             create_empty_private_file(&directory, SqliteFile::Database)
                 .unwrap_err()
@@ -140,10 +153,17 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         assert!(!root.join("atlas.sqlite").exists());
-        exacl::setfacl(directory.as_fd(), &[], None).unwrap();
+        assert!(
+            std::process::Command::new("chmod")
+                .arg("-N")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
         let file = create_empty_private_file(&directory, SqliteFile::Database).unwrap();
         let entry = exacl::AclEntry::allow_user(&uid, exacl::Perm::READ, None);
-        exacl::setfacl(file.as_fd(), &[entry], None).unwrap();
+        exacl::setfacl(&[root.join("atlas.sqlite")], &[entry], None).unwrap();
         assert_eq!(
             reject_extended_acl(&file).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
