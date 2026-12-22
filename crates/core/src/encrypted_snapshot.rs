@@ -264,76 +264,81 @@ fn write_impl(_directory: &File, _sealed: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn key() -> SnapshotKey {
-        SnapshotKey::from_bytes([0x2a; 32])
+    fn random_key() -> SnapshotKey {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).expect("OS randomness for test key");
+        SnapshotKey::from_bytes(bytes)
     }
 
     fn sealed() -> SealedPreferencesSnapshot {
-        seal_preferences_snapshot(&key(), b"sealed fixture").unwrap()
+        seal_preferences_snapshot(&random_key(), b"sealed fixture").unwrap()
     }
 
     #[test]
     fn sealed_snapshot_round_trips_and_uses_a_fresh_nonce() {
         let plaintext = b"strictly allowlisted preferences snapshot fixture";
-        let sealed = seal_preferences_snapshot(&key(), plaintext).unwrap();
+        let key = random_key();
+        let sealed = seal_preferences_snapshot(&key, plaintext).unwrap();
         assert_eq!(
-            open_preferences_snapshot(&key(), sealed.as_bytes()).unwrap(),
+            open_preferences_snapshot(&key, sealed.as_bytes()).unwrap(),
             plaintext
         );
-        let second = seal_preferences_snapshot(&key(), plaintext).unwrap();
+        let second = seal_preferences_snapshot(&key, plaintext).unwrap();
         assert_ne!(sealed, second);
         assert_ne!(&sealed.as_bytes()[..MAGIC.len()], &plaintext[..MAGIC.len()]);
     }
 
     #[test]
     fn tampered_header_ciphertext_and_wrong_key_are_rejected() {
-        let sealed = seal_preferences_snapshot(&key(), b"fixture").unwrap();
-        let mut wrong_key = [0x2a; 32];
-        wrong_key[0] = 0x2b;
+        let key = random_key();
+        let sealed = seal_preferences_snapshot(&key, b"fixture").unwrap();
+        let mut wrong_bytes = key.0;
+        wrong_bytes[0] ^= 1;
         assert_eq!(
-            open_preferences_snapshot(&SnapshotKey::from_bytes(wrong_key), sealed.as_bytes()),
+            open_preferences_snapshot(&SnapshotKey::from_bytes(wrong_bytes), sealed.as_bytes()),
             Err(SnapshotEnvelopeError::Authentication)
         );
         for index in [MAGIC.len(), MAGIC.len() + 1, MAGIC.len() + 2] {
             let mut tampered = sealed.as_bytes().to_vec();
             tampered[index] ^= 1;
-            assert!(open_preferences_snapshot(&key(), &tampered).is_err());
+            assert!(open_preferences_snapshot(&key, &tampered).is_err());
         }
         let mut tampered = sealed.as_bytes().to_vec();
         *tampered.last_mut().unwrap() ^= 1;
         assert_eq!(
-            open_preferences_snapshot(&key(), &tampered),
+            open_preferences_snapshot(&key, &tampered),
             Err(SnapshotEnvelopeError::Authentication)
         );
         let mut tampered = sealed.as_bytes().to_vec();
         tampered[MAGIC.len() + 3] ^= 1;
         assert_eq!(
-            open_preferences_snapshot(&key(), &tampered),
+            open_preferences_snapshot(&key, &tampered),
             Err(SnapshotEnvelopeError::Authentication)
         );
     }
 
     #[test]
     fn malformed_future_and_oversized_envelopes_fail_closed() {
+        let key = random_key();
         assert_eq!(
-            open_preferences_snapshot(&key(), b"short"),
+            open_preferences_snapshot(&key, b"short"),
             Err(SnapshotEnvelopeError::Malformed)
         );
-        let sealed = seal_preferences_snapshot(&key(), b"fixture").unwrap();
+        let sealed = seal_preferences_snapshot(&key, b"fixture").unwrap();
         let mut future = sealed.as_bytes().to_vec();
         future[MAGIC.len()] = FORMAT_VERSION.saturating_add(1);
         assert_eq!(
-            open_preferences_snapshot(&key(), &future),
+            open_preferences_snapshot(&key, &future),
             Err(SnapshotEnvelopeError::UnsupportedVersion)
         );
         let mut bad_magic = sealed.as_bytes().to_vec();
         bad_magic[0] ^= 1;
         assert_eq!(
-            open_preferences_snapshot(&key(), &bad_magic),
+            open_preferences_snapshot(&key, &bad_magic),
             Err(SnapshotEnvelopeError::Malformed)
         );
         assert_eq!(
-            seal_preferences_snapshot(&key(), &vec![0; MAX_PREFERENCES_PLAINTEXT_BYTES + 1]),
+            seal_preferences_snapshot(&key, &vec![0; MAX_PREFERENCES_PLAINTEXT_BYTES + 1]),
             Err(SnapshotEnvelopeError::TooLarge)
         );
     }

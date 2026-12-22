@@ -1127,7 +1127,9 @@ mod tests {
         };
         original.put_preferences(None, &expected).unwrap();
         let plaintext = original.export_display_preferences_snapshot().unwrap();
-        let key = SnapshotKey::from_bytes([0x11; 32]);
+        let mut key_bytes = [0_u8; 32];
+        getrandom::fill(&mut key_bytes).unwrap();
+        let key = SnapshotKey::from_bytes(key_bytes);
         let sealed = seal_preferences_snapshot(&key, &plaintext).unwrap();
         assert!(!sealed.as_bytes().starts_with(b"SQLite format 3"));
         let opened = open_preferences_snapshot(&key, sealed.as_bytes()).unwrap();
