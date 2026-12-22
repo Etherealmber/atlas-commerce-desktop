@@ -210,9 +210,12 @@ exemption for other advisories.
    flows as if they were functional.
 3. Establish a real sync contract: server-supported idempotency, durable
    change cursor, conflict semantics, authorization, rate limits and error
-   handling. The journal is not yet an outbox state machine: acknowledgements,
-   retries, backoff, conflicts and multi-account/server isolation are missing.
-   Do not replay writes against existing endpoints without that contract.
+   handling. An isolated in-memory `disconnected_outbox` model exercises pending,
+   sending, retry backoff and terminal failure transitions; it is not wired to
+   the journal, persisted, recovered after restart, or connected to a worker or
+   server. Acknowledgements, actual retries, conflicts and multi-account/server
+   isolation remain missing. Do not replay writes against existing endpoints
+   without that contract.
 4. Implement secure, consistent online/offline database backup and restore,
    including SQLite transaction consistency and encrypted credential exclusion.
 5. Add connection and conflict controls to the actual web frontend and verify

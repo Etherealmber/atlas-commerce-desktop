@@ -10,6 +10,7 @@ pub mod desktop_ipc_contract;
 pub mod desktop_update;
 pub mod device;
 pub mod dirs;
+pub mod disconnected_outbox;
 pub mod encrypted_store_boundary;
 pub mod format;
 pub mod jobs;
