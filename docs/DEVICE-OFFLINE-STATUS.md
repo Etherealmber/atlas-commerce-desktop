@@ -62,8 +62,10 @@ directory handle after checking owner and mode 0700. It uses descriptor-relative
 creation and refuses existing entries. On macOS it also rejects extended ACLs
 on the directory and created file; Windows remains unsupported. It does not
 open or validate the directory path, is not used by `LocalStore`, and does not
-control SQLite-created journal/WAL/shared-memory files. Never precreate sidecars
-for a live SQLite database. This does not satisfy the cross-platform file
+control SQLite-created journal/WAL/shared-memory files. An isolated test checks
+that pre-existing symlinks and hard links at each fixed name are rejected without
+modifying their target; it does not test SQLite's creation or recovery lifecycle.
+Never precreate sidecars for a live SQLite database. This does not satisfy the cross-platform file
 protection requirement or make plaintext data safe.
 
 A production encryption design must use authenticated encryption with keys

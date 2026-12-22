@@ -174,6 +174,47 @@ mod tests {
     }
 
     #[test]
+    fn each_fixed_name_rejects_existing_links_without_touching_target() {
+        use std::io::Read;
+
+        let root = std::env::temp_dir().join(format!("atlas-link-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = root.join("unrelated-target");
+        std::fs::write(&target, b"untouched fixture").unwrap();
+        let directory = File::open(&root).unwrap();
+        for kind in [
+            SqliteFile::Database,
+            SqliteFile::RollbackJournal,
+            SqliteFile::Wal,
+            SqliteFile::SharedMemory,
+        ] {
+            let path = root.join(kind.name());
+            symlink(&target, &path).unwrap();
+            assert!(create_empty_private_file(&directory, kind).is_err());
+            assert!(
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            std::fs::remove_file(&path).unwrap();
+            std::fs::hard_link(&target, &path).unwrap();
+            assert!(create_empty_private_file(&directory, kind).is_err());
+            assert_eq!(std::fs::metadata(&target).unwrap().nlink(), 2);
+            std::fs::remove_file(&path).unwrap();
+            let mut bytes = Vec::new();
+            File::open(&target)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, b"untouched fixture");
+        }
+        drop(directory);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn creates_fixed_files_private_and_refuses_existing_or_unsafe_paths() {
         let root = std::env::temp_dir().join(format!("atlas-private-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
