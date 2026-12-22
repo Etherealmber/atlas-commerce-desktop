@@ -79,25 +79,25 @@ egui = "0.36.2"
 # (avatar URLs) with its built-in byte cache; reqwest is already a dependency.
 egui_extras = { version = "0.36.2", features = ["image", "svg", "http"] }
 
-# fastframe — every crate on the same git tag, v0.17.1.
-fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-theme = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-log = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-file = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-notifications = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-update = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1", features = ["reqwest"] }
-fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-power = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
-fastframe-desktop = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
+# fastframe — every crate on the same git tag, v0.17.2.
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-theme = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-log = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-file = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-notifications = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-update = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2", features = ["reqwest"] }
+fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-power = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
+fastframe-desktop = { git = "https://github.com/crmne/fastframe", tag = "v0.17.2" }
 
 [profile.release]
 # Small, fast binaries: sub-second startup, low RAM — no debug symbols in the

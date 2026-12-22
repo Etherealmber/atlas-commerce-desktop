@@ -28,6 +28,17 @@ offline mode or used to claim web parity.
   model, secure backup/restore, and a key-management/encryption design. Existing
   OS credential-vault behavior is unchanged.
 
+## UI parity strategy
+
+The target is the exact pinned `web/atlas-commerce` React + Vite `dist/` bundle
+rendered in a Rust WebView shell, not a native rewrite of web buttons, settings,
+tokens or menus. Rust provides the backend and typed IPC, vault, storage, sync
+and OS integration. Local packaged assets, a restricted origin and CSP, and a
+validated IPC boundary are prerequisites; none is implemented here. Using the
+same bundle is the intended way to preserve UI behavior, not evidence of 100%
+parity until packaged platform behavior and interactions are measured. The
+existing egui application remains the fallback.
+
 ## Storage threat model and encryption boundary
 
 The current SQLite database contains plaintext business records and journal
@@ -110,8 +121,12 @@ typed theme, language and reduced-motion values in a fresh in-memory database,
 uses SQLite's online backup API to snapshot that database, checks integrity,
 and returns unencrypted bytes. It never copies the original database pages,
 free-text records, account records, vault entries or journal. Tests open these
-bytes in a separate in-memory connection; this is not a clean-app restore or
-an export of inventory, clients, invoices, or pending changes. Generic JSON and
+bytes in a separate in-memory connection. The matching isolated importer
+accepts only the exact version-1 schema, integrity-checks it, validates the
+allowed row and reconstructs a new in-memory store; it does not authenticate
+input or preserve arbitrary input pages. Deleted or unused bytes in a hostile
+input are not proven absent, but are never copied to the new store. This is
+not a clean-app restore or an export of inventory, clients, invoices, or pending changes. Generic JSON and
 historical journal data cannot yet be proven credential-free, so a full backup
 remains prohibited. No file is written or app UI connected by this primitive.
 

@@ -327,7 +327,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Generate the lockfile the scanner reads
-        run: cargo generate-lockfile
+        run: |
+          cargo generate-lockfile
+          mkdir -p "$LOG_DIR"
+          cp Cargo.lock "$LOG_DIR/Cargo.lock"
+          awk '/^name = "getrandom"$/ {print; getline; print}' Cargo.lock | tee "$LOG_DIR/getrandom-versions.log"
       # Same pinned image google/osv-scanner-action wraps, invoked directly so
       # the full scanner output can be captured as an artifact. One explicit
       # input: the generated Cargo.lock (a full-tree scan would also see the
@@ -378,7 +382,7 @@ jobs:
           # 60 KB in the check-run API, which remains readable when artifact
           # downloads are unavailable; retain the full log as an artifact.
           if [ -f "$LOG_DIR/osv.log" ]; then
-            sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/osv.log" | tail -c 60000 > /tmp/osv-diagnostics.txt
+            { cat "$LOG_DIR/getrandom-versions.log"; sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/osv.log" | tail -c 55000; } > /tmp/osv-diagnostics.txt
           else
             echo 'OSV log was not produced; inspect the scan setup step.' > /tmp/osv-diagnostics.txt
           fi

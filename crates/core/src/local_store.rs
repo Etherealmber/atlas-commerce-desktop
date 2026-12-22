@@ -15,6 +15,13 @@ use thiserror::Error;
 
 const SCHEMA_VERSION: i64 = 1;
 const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+const MAX_PREFERENCES_SNAPSHOT_BYTES: usize = 1024 * 1024;
+const PREFERENCES_SNAPSHOT_TABLE: &str = "CREATE TABLE display_preferences (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                theme TEXT NOT NULL CHECK(theme IN ('system', 'light', 'dark')),
+                language TEXT NOT NULL CHECK(language IN ('fr', 'en')),
+                reduced_motion INTEGER NOT NULL CHECK(reduced_motion IN (0, 1))
+            )";
 
 /// Errors deliberately distinguish local edit conflicts from storage errors.
 #[derive(Debug, Error)]
@@ -393,16 +400,9 @@ impl LocalStore {
         // A fresh in-memory schema guarantees no source pages or journal bytes
         // survive in the exported file, including old or deleted records.
         let source = Connection::open_in_memory()?;
-        source.execute_batch(
-            "PRAGMA temp_store = MEMORY;
-            CREATE TABLE display_preferences (
-                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-                theme TEXT NOT NULL CHECK(theme IN ('system', 'light', 'dark')),
-                language TEXT NOT NULL CHECK(language IN ('fr', 'en')),
-                reduced_motion INTEGER NOT NULL CHECK(reduced_motion IN (0, 1))
-            );
-            PRAGMA user_version = 1;",
-        )?;
+        source.execute_batch(&format!(
+            "PRAGMA temp_store = MEMORY; {PREFERENCES_SNAPSHOT_TABLE}; PRAGMA user_version = 1;"
+        ))?;
         if let Some(preferences) = preferences {
             let theme = match preferences.theme {
                 LocalTheme::System => "system",
@@ -431,6 +431,85 @@ impl LocalStore {
             return Err(StoreError::Integrity);
         }
         Ok(destination.serialize(rusqlite::MAIN_DB)?.to_vec())
+    }
+
+    /// Import a display-preferences snapshot into a new, isolated in-memory store.
+    ///
+    /// Only the exact v1 schema and a single strictly typed row are accepted.
+    /// No input pages or other records are copied. This does not authenticate
+    /// the input, restore a full database, or connect it to the application.
+    pub fn import_display_preferences_snapshot(bytes: &[u8]) -> Result<Self, StoreError> {
+        if bytes.is_empty() || bytes.len() > MAX_PREFERENCES_SNAPSHOT_BYTES {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut input = Connection::open_in_memory()?;
+        input.pragma_update(None, "trusted_schema", false)?;
+        input.deserialize_read_exact(rusqlite::MAIN_DB, bytes, bytes.len(), true)?;
+        let integrity: String =
+            input.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(StoreError::Integrity);
+        }
+        let version: i64 = input.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != 1 {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut schema = input.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")?;
+        let mut objects = schema.query([])?;
+        let Some(object) = objects.next()? else {
+            return Err(StoreError::InvalidRecord);
+        };
+        let kind: String = object.get(0)?;
+        let name: String = object.get(1)?;
+        let table: String = object.get(2)?;
+        let sql: Option<String> = object.get(3)?;
+        if kind != "table"
+            || name != "display_preferences"
+            || table != name
+            || sql.as_deref() != Some(PREFERENCES_SNAPSHOT_TABLE)
+            || objects.next()?.is_some()
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        drop(objects);
+        drop(schema);
+        let mut statement = input.prepare(
+            "SELECT singleton, theme, language, reduced_motion FROM display_preferences",
+        )?;
+        let mut rows = statement.query([])?;
+        let preferences = if let Some(row) = rows.next()? {
+            let singleton: i64 = row.get(0)?;
+            let theme: String = row.get(1)?;
+            let language: String = row.get(2)?;
+            let reduced_motion: i64 = row.get(3)?;
+            let theme = match theme.as_str() {
+                "system" => LocalTheme::System,
+                "light" => LocalTheme::Light,
+                "dark" => LocalTheme::Dark,
+                _ => return Err(StoreError::InvalidRecord),
+            };
+            let language = match language.as_str() {
+                "fr" => LocalLanguage::French,
+                "en" => LocalLanguage::English,
+                _ => return Err(StoreError::InvalidRecord),
+            };
+            if singleton != 1 || !(0..=1).contains(&reduced_motion) || rows.next()?.is_some() {
+                return Err(StoreError::InvalidRecord);
+            }
+            Some(LocalPreferences {
+                theme,
+                language,
+                reduced_motion: reduced_motion == 1,
+            })
+        } else {
+            None
+        };
+        let mut restored = Self::initialize(Connection::open_in_memory()?)?;
+        if let Some(preferences) = preferences {
+            restored.put_preferences(None, &preferences)?;
+        }
+        restored.check_integrity()?;
+        Ok(restored)
     }
 
     /// Read a bounded page of journal entries in commit order.
@@ -860,6 +939,73 @@ mod tests {
             })
             .unwrap();
         assert_eq!(original, 1);
+    }
+
+    #[test]
+    fn preferences_import_round_trips_into_clean_in_memory_store() {
+        let mut original = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let empty = original.export_display_preferences_snapshot().unwrap();
+        let restored = LocalStore::import_display_preferences_snapshot(&empty).unwrap();
+        assert!(restored.get_preferences().unwrap().is_none());
+        assert!(restored.journal_after(0, 10).unwrap().is_empty());
+        original
+            .put(
+                "client",
+                "private",
+                None,
+                Some(r#"{"name":"not exported"}"#),
+            )
+            .unwrap();
+        let expected = LocalPreferences {
+            theme: LocalTheme::Light,
+            language: LocalLanguage::French,
+            reduced_motion: false,
+        };
+        original.put_preferences(None, &expected).unwrap();
+        let snapshot = original.export_display_preferences_snapshot().unwrap();
+        let restored = LocalStore::import_display_preferences_snapshot(&snapshot).unwrap();
+        assert_eq!(restored.get_preferences().unwrap().unwrap().1, expected);
+        assert!(restored.get("client", "private").unwrap().is_none());
+        assert_eq!(restored.journal_after(0, 10).unwrap().len(), 1);
+        restored.check_integrity().unwrap();
+    }
+
+    fn modified_snapshot(sql: &str) -> Vec<u8> {
+        let original = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let bytes = original.export_display_preferences_snapshot().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .deserialize_read_exact(rusqlite::MAIN_DB, bytes.as_slice(), bytes.len(), false)
+            .unwrap();
+        connection.execute_batch(sql).unwrap();
+        connection.serialize(rusqlite::MAIN_DB).unwrap().to_vec()
+    }
+
+    #[test]
+    fn preferences_import_rejects_unexpected_schema_version_content_and_corruption() {
+        for sql in [
+            "PRAGMA user_version = 2;",
+            "CREATE TABLE extra (secret TEXT);",
+            "CREATE VIEW extra AS SELECT * FROM display_preferences;",
+            "ALTER TABLE display_preferences ADD COLUMN extra TEXT;",
+            "DROP TABLE display_preferences; CREATE TABLE display_preferences(singleton INTEGER, theme TEXT, language TEXT, reduced_motion INTEGER);",
+            "PRAGMA ignore_check_constraints=ON; INSERT INTO display_preferences VALUES (2, 'dark', 'en', 0);",
+            "PRAGMA ignore_check_constraints=ON; INSERT INTO display_preferences VALUES (1, 'dark', 'en', 2);",
+        ] {
+            assert!(
+                LocalStore::import_display_preferences_snapshot(&modified_snapshot(sql)).is_err(),
+                "accepted {sql}"
+            );
+        }
+        assert!(LocalStore::import_display_preferences_snapshot(b"not sqlite").is_err());
+        assert!(
+            LocalStore::import_display_preferences_snapshot(&vec![
+                0;
+                MAX_PREFERENCES_SNAPSHOT_BYTES
+                    + 1
+            ])
+            .is_err()
+        );
     }
 
     #[test]
