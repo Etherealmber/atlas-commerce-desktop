@@ -48,18 +48,7 @@ pub fn create_empty_private_file(directory: &File, kind: SqliteFile) -> io::Resu
 fn create_impl(directory: &File, kind: SqliteFile) -> io::Result<File> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let meta = directory.metadata()?;
-    if !meta.is_dir()
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.mode() & 0o7777 != 0o700
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "private directory required",
-        ));
-    }
-    #[cfg(target_os = "macos")]
-    reject_extended_acl(directory)?;
+    verify_private_directory(directory)?;
     let fd = rustix::fs::openat(
         directory,
         kind.name(),
@@ -90,8 +79,30 @@ fn create_impl(directory: &File, kind: SqliteFile) -> io::Result<File> {
     Ok(file)
 }
 
+/// Verify that an already-opened directory handle is owner-only on Unix.
+/// This does not prove how the path was opened or protect against races or
+/// same-user processes; callers must own the directory exclusively.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn verify_private_directory(directory: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = directory.metadata()?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o7777 != 0o700
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory required",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    reject_extended_acl(directory)?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
-fn reject_extended_acl(file: &File) -> io::Result<()> {
+pub(crate) fn reject_extended_acl(file: &File) -> io::Result<()> {
     use std::ffi::{c_int, c_void};
     use std::os::fd::AsRawFd;
 

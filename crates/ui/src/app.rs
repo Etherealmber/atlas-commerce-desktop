@@ -1320,6 +1320,22 @@ impl AtlasApp {
         if self.update.progress.is_some() {
             return;
         }
+        if self.update.last_manifest.as_ref().is_some_and(|manifest| {
+            crate::update::fastframe_requires_manual_install(
+                env!("CARGO_PKG_VERSION"),
+                &manifest.version,
+            )
+        }) {
+            self.update.auto_download = false;
+            self.update.error = Some(
+                t!(
+                    self.locale,
+                    "This stable build can discover a pre-release, but fastframe 0.20.0 cannot install it automatically. Download it manually from GitHub Releases."
+                )
+                .into_owned(),
+            );
+            return;
+        }
         self.update.auto_download = auto;
         let progress = Arc::new(Mutex::new((0_u64, 0_u64)));
         self.update_progress = progress.clone();

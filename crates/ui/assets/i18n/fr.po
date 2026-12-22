@@ -2648,3 +2648,9 @@ msgstr "L’installation CDN n’est pas encore disponible."
 
 msgid "GitHub · Size and SHA-256 are not provided by this manifest."
 msgstr "GitHub · Taille et SHA-256 non indiqués par ce manifeste."
+
+msgid "This stable build can discover a pre-release, but fastframe 0.20.0 cannot install it automatically. Download it manually from GitHub Releases."
+msgstr "Cette version stable peut détecter une préversion, mais fastframe 0.20.0 ne peut pas l’installer automatiquement. Téléchargez-la manuellement depuis GitHub Releases."
+
+msgid "The Pre-release channel affects discovery only. fastframe 0.20.0 installs a pre-release only over an existing pre-release build; a stable build must install it manually from GitHub Releases."
+msgstr "Le canal Préversion ne concerne que la détection. fastframe 0.20.0 n’installe une préversion que par-dessus une version déjà en préversion ; une version stable doit l’installer manuellement depuis GitHub Releases."

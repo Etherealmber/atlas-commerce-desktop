@@ -186,6 +186,25 @@ mod tests {
     }
 
     #[test]
+    fn update_channel_defaults_stable_and_pre_release_is_persisted() {
+        assert_eq!(Settings::default().update_channel, UpdateChannel::Stable);
+        assert_eq!(
+            serde_json::from_str::<Settings>("{}")
+                .unwrap()
+                .update_channel,
+            UpdateChannel::Stable
+        );
+        let settings = Settings {
+            update_channel: UpdateChannel::Prerelease,
+            ..Settings::default()
+        };
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert!(encoded.contains(r#""update_channel":"prerelease""#));
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.update_channel, UpdateChannel::Prerelease);
+    }
+
+    #[test]
     fn records_only_observed_version_transitions_and_bounds_history() {
         let mut settings: Settings = serde_json::from_str(r#"{"language":"fr"}"#).unwrap();
         assert_eq!(settings.first_observed_version, None);

@@ -47,6 +47,9 @@ connected to a WebView or backend. The pinned frontend uses its existing web
 authentication flow and does not implement this IPC contract; integration
 requires a jointly versioned frontend change, strict origin/CSP and
 authorization. The placeholders do not constitute a working login round trip.
+`IntegrationReadiness::CURRENT` in that module keeps both `web_dist_mounted`
+and `live_login_ipc` false and must stay that way until the pinned frontend
+and host are wired and exercised end to end.
 
 ## Storage threat model and encryption boundary
 
@@ -92,7 +95,23 @@ choosing it. Define key rotation, recovery when the vault is unavailable,
 account/server isolation, integrity verification and restore to a new device.
 Do not silently fall back to plaintext, a hardcoded key, or an in-memory vault.
 Encrypted backups need explicit user-controlled recovery material; credentials
-and OS-vault entries remain excluded. None of these mechanisms is implemented.
+and OS-vault entries remain excluded. Only the isolated envelope primitive
+below exists: key management, rotation, recovery, full-store encryption and
+application wiring remain unimplemented.
+
+`encrypted_snapshot` seals only the already allowlisted display-preferences
+snapshot bytes in a bounded, versioned XChaCha20-Poly1305 envelope. The header
+is authenticated, every seal generates a fresh 24-byte nonce, and the
+`SnapshotKey` cannot be serialized, cloned or read through its fields and is
+zeroized on drop. A Linux/macOS helper can exclusively create the fixed-name
+`atlas-preferences.atlasenc` file with mode 0600 beside an already-open 0700
+directory; it uses `openat(O_EXCL|O_NOFOLLOW)`, rejects existing paths and on
+macOS rejects extended ACLs. Windows still returns `Unsupported`; no Windows
+ACL enforcement exists. The helper is not wired to the app, `LocalStore`, the
+OS vault, key creation/wrapping, a backup lifecycle or restore. Calling
+`SnapshotKey::from_bytes` in production would bypass key management and must
+not be used as a vault substitute. The generic plaintext store and unencrypted
+preferences export/importer are unchanged.
 
 `encrypted_store_boundary` defines an opaque future vault-key interface and an
 unsupported backend that fails without opening files or requesting keys. It is
@@ -108,7 +127,7 @@ the placeholder IPC always responds unsupported and is not wired to storage.
 Keep the store disconnected; no new IPC or encrypted-store interface accepts
 credential payloads, and credentials must remain in the OS vault.
 
-### Proposed file and backup boundary (not implemented)
+### Proposed file and backup boundary (partial groundwork only)
 
 - Open the storage directory through platform APIs without following symlinks
   or reparse points, verify ownership and access controls, and keep a trusted
@@ -221,6 +240,27 @@ exemption for other advisories.
 5. Add connection and conflict controls to the actual web frontend and verify
    web asset provenance, both themes, DPI, accessibility and screenshots.
 
+## Update discovery and installer boundary
+
+The GitHub fallback in `crates/ui/src/update.rs` uses the pure selection rules
+in `atlas_core::update_feed`. Tags are parsed as strict SemVer after stripping
+one leading `v`/`V`; invalid tags are ignored. Stable discovery (the persisted
+default) ignores drafts, GitHub `prerelease` entries and tags with a SemVer
+prerelease suffix. Pre-release discovery considers both stable and pre-release
+entries and chooses the highest valid SemVer tag. The selected `update.json`
+version must match that tag. The listing is bounded, ETag caching stays
+per-channel, rate-limit windows are persisted, and offline or HTTP failures
+are shown without blocking startup. The Worker/CDN1 manifest path is separate
+and CDN1 installation remains unavailable.
+
+Discovery is not installation. fastframe 0.20.0 only permits installing a
+prerelease when the running build is itself a prerelease. A stable build can
+discover a prerelease via the Pre-release channel, but fastframe cannot install
+it automatically: the UI states this and requires a manual download from
+GitHub Releases. No stable-to-prerelease automatic install is claimed. The
+real installer, signature/checksum verification and an end-to-end update still
+require platform verification.
+
 ## End-to-end test matrix
 
 | Scenario | Status | Required evidence |
@@ -230,7 +270,7 @@ exemption for other advisories.
 | Restart after edits/deletion | Partial primitive tests passed in CI `50695043545` | Full app must preserve all records, tombstones and journal |
 | Reconnect and replay with backoff/idempotency | Not implemented | Server-backed contract tests, duplicate and crash/retry cases |
 | Conflict detection and resolution | Local revision check only | Remote conflicts presented and resolved without silent data loss |
-| Backup and restore | Preferences-only in-memory primitive passed in CI `51004679660` on Linux, macOS and Windows; full backup not implemented | Consistent full backup, restore into clean app, integrity and permissions checks |
+| Backup and restore | Preferences-only in-memory primitive passed in CI `51004679660` on Linux, macOS and Windows; isolated sealed-envelope and Unix private-file primitives are unit-tested; full backup/restore and Windows ACLs still not implemented | Consistent full backup into clean app, key management, integrity and permissions checks |
 | Embedded frontend offline, all platforms | Not implemented | Windows, macOS, Linux packaged cold boot and no external dependencies |
 | UI parity in light/dark and scroll slices | Not measured | Reference-based screenshot and interaction comparisons |
 

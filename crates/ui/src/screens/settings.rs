@@ -1706,6 +1706,12 @@ fn updates_section(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         UpdateChannel::Stable => t!(app.locale, "Stable"),
         UpdateChannel::Prerelease => t!(app.locale, "Pre-release"),
     };
+    let manual_prerelease = app.update.last_manifest.as_ref().is_some_and(|manifest| {
+        crate::update::fastframe_requires_manual_install(
+            env!("CARGO_PKG_VERSION"),
+            &manifest.version,
+        )
+    });
     let title = if app.update.checking {
         t!(app.locale, "Checking for updates…").into_owned()
     } else if let Some(version) = &app.update.ready_version {
@@ -1778,7 +1784,16 @@ fn updates_section(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
                         .size(12.0),
                 );
                 ui.add_space(10.0);
-                if app.update.ready_version.is_some() {
+                if manual_prerelease {
+                    ui.label(
+                        RichText::new(t!(
+                            app.locale,
+                            "This stable build can discover a pre-release, but fastframe 0.20.0 cannot install it automatically. Download it manually from GitHub Releases."
+                        ))
+                        .color(palette.secondary)
+                        .size(12.0),
+                    );
+                } else if app.update.ready_version.is_some() {
                     if primary_button(ui, t!(app.locale, "Restart and install"), palette, true) {
                         app.update.dialog_open = true;
                     }
@@ -1932,6 +1947,15 @@ fn updates_section(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
                 }
             }
         });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(t!(
+                app.locale,
+                "The Pre-release channel affects discovery only. fastframe 0.20.0 installs a pre-release only over an existing pre-release build; a stable build must install it manually from GitHub Releases."
+            ))
+            .color(palette.secondary)
+            .size(12.0),
+        );
     });
 
     // Release notes are supplied by the actual release feed, not a hard-coded

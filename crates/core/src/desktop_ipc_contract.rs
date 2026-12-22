@@ -11,6 +11,26 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// Limit parsing before deserialization; the host must impose its own limits too.
 pub const MAX_REQUEST_BYTES: usize = 4096;
 
+/// Facts about the current build's WebView integration. Both flags remain
+/// false because the pinned `web/atlas-commerce` `dist/` is not mounted and no
+/// live login IPC round trip is wired or tested end to end yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegrationReadiness {
+    /// The pinned local `dist/` is actually served in a WebView.
+    pub web_dist_mounted: bool,
+    /// Login requests reach a real, origin-checked host and return a session
+    /// through a validated round trip.
+    pub live_login_ipc: bool,
+}
+
+impl IntegrationReadiness {
+    /// Truthful readiness for this provisional contract revision.
+    pub const CURRENT: Self = Self {
+        web_dist_mounted: false,
+        live_login_ipc: false,
+    };
+}
+
 /// Non-secret placeholder operations; none is currently implemented.
 /// The pinned web frontend does not currently send these IPC messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,5 +216,26 @@ mod tests {
             parse_request(&vec![b' '; MAX_REQUEST_BYTES + 1]),
             Err(ContractError::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn web_dist_mount_and_live_login_round_trip_are_not_claimed_ready() {
+        let readiness = IntegrationReadiness::CURRENT;
+        assert!(!readiness.web_dist_mounted);
+        assert!(!readiness.live_login_ipc);
+        for operation in [
+            RequestKind::GetCapabilities,
+            RequestKind::GetDisplayPreferences,
+            RequestKind::BeginLogin,
+            RequestKind::GetSessionStatus,
+        ] {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: 1,
+                operation,
+            };
+            let response = unsupported_response(&request);
+            assert_eq!(response.status, ResponseStatus::Unsupported);
+        }
     }
 }

@@ -1113,6 +1113,32 @@ mod tests {
         restored.check_integrity().unwrap();
     }
 
+    #[test]
+    fn sealed_preferences_snapshot_round_trips_through_the_strict_importer() {
+        use crate::encrypted_snapshot::{
+            SnapshotKey, open_preferences_snapshot, seal_preferences_snapshot,
+        };
+
+        let mut original = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let expected = LocalPreferences {
+            theme: LocalTheme::Dark,
+            language: LocalLanguage::English,
+            reduced_motion: true,
+        };
+        original.put_preferences(None, &expected).unwrap();
+        let plaintext = original.export_display_preferences_snapshot().unwrap();
+        let key = SnapshotKey::from_bytes([0x11; 32]);
+        let sealed = seal_preferences_snapshot(&key, &plaintext).unwrap();
+        assert!(!sealed.as_bytes().starts_with(b"SQLite format 3"));
+        let opened = open_preferences_snapshot(&key, sealed.as_bytes()).unwrap();
+        let restored = LocalStore::import_display_preferences_snapshot(&opened).unwrap();
+        assert_eq!(restored.get_preferences().unwrap().unwrap().1, expected);
+        assert!(restored.check_integrity().is_ok());
+        let mut tampered = sealed.as_bytes().to_vec();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(open_preferences_snapshot(&key, &tampered).is_err());
+    }
+
     fn modified_snapshot(sql: &str) -> Vec<u8> {
         let original = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
         let bytes = original.export_display_preferences_snapshot().unwrap();
