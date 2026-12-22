@@ -203,7 +203,7 @@ fn draw_editor(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(480.0, 420.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("delivery-note-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("delivery-note-scrim")) {
         app.delivery_note_editor = None;
         return;
     }

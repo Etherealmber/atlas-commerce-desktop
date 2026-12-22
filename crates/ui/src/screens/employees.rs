@@ -653,7 +653,7 @@ fn new_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             620.0_f32.min((screen.height() - 32.0).max(1.0)),
         ),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("employee-new-scrim"))
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("employee-new-scrim"))
         && !app.employee_new.as_ref().is_some_and(|form| form.saving)
     {
         app.employee_new = None;
@@ -886,7 +886,7 @@ fn pay_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(480.0, 360.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("employee-pay-scrim"))
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("employee-pay-scrim"))
         && !app.employee_pay.as_ref().is_some_and(|form| form.saving)
     {
         app.employee_pay = None;
@@ -935,7 +935,7 @@ fn resign_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(480.0, 320.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("employee-resign-scrim"))
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("employee-resign-scrim"))
         && !app.employee_resign.as_ref().is_some_and(|form| form.saving)
     {
         app.employee_resign = None;

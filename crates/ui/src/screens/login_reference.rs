@@ -17,7 +17,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 fn image(ui: &Ui, bytes: &'static [u8], name: &'static str, bounds: Rect) {
-    let id = Id::new(name);
+    let id = Id::unique(name);
     let cached = ui
         .ctx()
         .data(|data| data.get_temp::<egui::TextureHandle>(id));
@@ -61,7 +61,7 @@ fn button(
     ink: Color32,
     radius: u8,
 ) -> bool {
-    let response = ui.interact(bounds, Id::new(id), Sense::click());
+    let response = ui.interact(bounds, Id::unique(id), Sense::click());
     let fill = if response.hovered() {
         fill.gamma_multiply(1.1)
     } else {
@@ -247,10 +247,10 @@ pub(super) fn draw(app: &mut AtlasApp, ui: &mut Ui, palette: &Palette) {
                     Color32::from_rgb(248, 113, 113),
                 );
             }
-            let user_id = Id::new("login-reference-username");
-            let pass_id = Id::new("login-reference-password");
-            let otp_id = Id::new("login-reference-otp");
-            let focus_once = Id::new("login-reference-focused");
+            let user_id = Id::unique("login-reference-username");
+            let pass_id = Id::unique("login-reference-password");
+            let otp_id = Id::unique("login-reference-otp");
+            let focus_once = Id::unique("login-reference-focused");
             if !ui
                 .ctx()
                 .data(|data| data.get_temp::<bool>(focus_once).unwrap_or(false))
@@ -403,7 +403,7 @@ pub(super) fn draw(app: &mut AtlasApp, ui: &mut Ui, palette: &Palette) {
                     app.login.show_password = !app.login.show_password;
                 }
                 let check = rect(fx, base + 389.2 + shift, 20.0, 20.0);
-                let check_id = Id::new("login-remember-30");
+                let check_id = Id::unique("login-remember-30");
                 let mut checked = ui
                     .ctx()
                     .data(|data| data.get_temp::<bool>(check_id).unwrap_or(false));
@@ -620,7 +620,7 @@ pub(super) fn draw(app: &mut AtlasApp, ui: &mut Ui, palette: &Palette) {
                 );
                 let bounds = rect(x, footer_y + 17.0, galley.size().x, 18.0);
                 if ui
-                    .interact(bounds, Id::new(("login-footer", label)), Sense::click())
+                    .interact(bounds, Id::unique(("login-footer", label)), Sense::click())
                     .clicked()
                 {
                     let url = if path.starts_with('/') {

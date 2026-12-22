@@ -60,7 +60,7 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
     } else {
         RAIL_WIDTH_EXPANDED
     };
-    egui::Panel::left(egui::Id::new("shell-rail"))
+    egui::Panel::left(egui::Id::unique("shell-rail"))
         .exact_size(rail_width)
         .resizable(false)
         .show_separator_line(false)
@@ -76,7 +76,7 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
     // Transparent reserved space keeps content from sliding under controls;
     // the command surface itself is painted by the topbar, not a full slab.
     let mut topbar_rect = egui::Rect::NOTHING;
-    egui::Panel::top(egui::Id::new("shell-top-controls"))
+    egui::Panel::top(egui::Id::unique("shell-top-controls"))
         .exact_size(TITLEBAR_HEIGHT)
         .resizable(false)
         .show_separator_line(false)
@@ -114,7 +114,7 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
             None
         };
     if drawer_visible {
-        egui::Panel::right(egui::Id::new("agent-drawer"))
+        egui::Panel::right(egui::Id::unique("agent-drawer"))
             .exact_size(drawer_width)
             .resizable(false)
             .frame(
@@ -208,7 +208,7 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
         });
 
     if topbar_rect.is_positive() {
-        egui::Area::new(egui::Id::new("shell-floating-topbar"))
+        egui::Area::new(egui::Id::unique("shell-floating-topbar"))
             .order(egui::Order::Middle)
             .fixed_pos(topbar_rect.min)
             .constrain(false)
@@ -220,7 +220,7 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
     }
 
     if let Some(rect) = top_actions_slot {
-        egui::Area::new(egui::Id::new("shell-floating-page-actions"))
+        egui::Area::new(egui::Id::unique("shell-floating-page-actions"))
             .order(egui::Order::Middle)
             .fixed_pos(rect.min)
             .constrain(false)
@@ -267,7 +267,7 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
     };
     if dialogs_open {
         let screen = ctx.input(|input| input.viewport_rect());
-        egui::Area::new(egui::Id::new("page-dialog-layer"))
+        egui::Area::new(egui::Id::unique("page-dialog-layer"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
@@ -293,7 +293,7 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
     }
     if app.palette_open {
         let screen = ctx.input(|input| input.viewport_rect());
-        egui::Area::new(egui::Id::new("command-palette-layer"))
+        egui::Area::new(egui::Id::unique("command-palette-layer"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
@@ -306,17 +306,17 @@ pub fn draw_shell(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, pa
         draw_settings_dialog(app, ctx, palette);
     } else {
         ctx.data_mut(|data| {
-            data.insert_temp(egui::Id::new(super::settings::SETTINGS_OPEN_ID), false)
+            data.insert_temp(egui::Id::unique(super::settings::SETTINGS_OPEN_ID), false)
         });
     }
     if app.confirm_dialog.is_none() {
         ctx.data_mut(|data| {
-            data.insert_temp(egui::Id::new("signout-cancel-focus-initialized"), false)
+            data.insert_temp(egui::Id::unique("signout-cancel-focus-initialized"), false)
         });
     }
     if app.confirm_dialog.is_some() && !app.settings_dialog_open {
         let screen = ctx.input(|input| input.viewport_rect());
-        egui::Area::new(egui::Id::new("confirmation-layer"))
+        egui::Area::new(egui::Id::unique("confirmation-layer"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
@@ -342,12 +342,12 @@ fn draw_language_dialog(app: &mut AtlasApp, ctx: &egui::Context, palette: &Palet
             335.0_f32.min(screen.height()),
         ),
     );
-    egui::Area::new(egui::Id::new("language-dialog-layer"))
+    egui::Area::new(egui::Id::unique("language-dialog-layer"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
-            if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("language-dialog-scrim")) {
+            if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("language-dialog-scrim")) {
                 app.language_dialog_open = false;
                 return;
             }
@@ -411,14 +411,14 @@ fn draw_settings_dialog(app: &mut AtlasApp, ctx: &egui::Context, palette: &Palet
     let width = (screen.width() - 32.0).clamp(1.0, 1080.0);
     let height = (screen.height() - 32.0).clamp(1.0, 740.0);
     let dialog = egui::Rect::from_center_size(screen.center(), vec2(width, height));
-    egui::Area::new(egui::Id::new("settings-dialog-layer"))
+    egui::Area::new(egui::Id::unique("settings-dialog-layer"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
             let _ = ui.interact(
                 screen,
-                egui::Id::new("settings-dialog-scrim"),
+                egui::Id::unique("settings-dialog-scrim"),
                 egui::Sense::click(),
             );
             ui.painter()
@@ -457,12 +457,16 @@ fn draw_update_dialog(app: &mut AtlasApp, ctx: &egui::Context, palette: &Palette
     let width = (screen.width() - 32.0).clamp(1.0, 520.0);
     let height = (screen.height() - 32.0).clamp(1.0, 600.0);
     let dialog = egui::Rect::from_center_size(screen.center(), vec2(width, height));
-    egui::Area::new(egui::Id::new("update-dialog-layer"))
+    egui::Area::new(egui::Id::unique("update-dialog-layer"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
-            let _ = ui.interact(screen, egui::Id::new("update-scrim"), egui::Sense::click());
+            let _ = ui.interact(
+                screen,
+                egui::Id::unique("update-scrim"),
+                egui::Sense::click(),
+            );
             ui.painter()
                 .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(133));
             widgets::overlay_at(ui, dialog, |ui| {
@@ -579,7 +583,7 @@ fn draw_content(
         1.0
     } else {
         ctx.animate_bool_with_time_and_easing(
-            egui::Id::new(("shell-route-enter", app.anim_token)),
+            egui::Id::unique(("shell-route-enter", app.anim_token)),
             true,
             crate::motion::duration(crate::motion::BASE, app.settings.reduced_motion),
             crate::motion::standard,
@@ -665,7 +669,7 @@ fn draw_content(
                 _ => {}
             }
         });
-    topbar::record_scroll(app, ctx, scroll.state.offset.y);
+    topbar::record_scroll(app, ctx, scroll.state.offset().y);
 }
 
 /// Results are explicitly scoped: products are server-filtered (max 200),
@@ -726,7 +730,7 @@ fn draw_confirm_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette)
     let rect = egui::Rect::from_center_size(screen.center(), vec2(width, height));
 
     // Outside click cancels, mirroring the web wizard behaviour.
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("confirm-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("confirm-scrim")) {
         app.confirm_dialog = None;
         return;
     }
@@ -773,7 +777,7 @@ fn draw_confirm_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette)
                                     .stroke(egui::Stroke::new(1.0, palette.outline))
                                     .corner_radius(crate::theme::RADIUS_CONTROL as f32),
                             );
-                            let focused_id = egui::Id::new("signout-cancel-focus-initialized");
+                            let focused_id = egui::Id::unique("signout-cancel-focus-initialized");
                             if !ui
                                 .ctx()
                                 .data(|data| data.get_temp::<bool>(focused_id).unwrap_or(false))

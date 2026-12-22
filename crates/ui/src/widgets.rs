@@ -888,10 +888,10 @@ pub fn fab(
     tooltip: &str,
     reduced_motion: bool,
 ) -> egui::Response {
-    let id = egui::Id::new(("atlas-fab", id_salt));
+    let id = egui::Id::unique(("atlas-fab", id_salt));
     // 220 ms scale-in on the shared standard curve (web motion `.22s`).
     let entrance = ctx.animate_bool_with_time_and_easing(
-        egui::Id::new(("atlas-fab-in", id_salt)),
+        egui::Id::unique(("atlas-fab-in", id_salt)),
         true,
         crate::motion::duration(crate::motion::FAST, reduced_motion),
         crate::motion::standard,
@@ -904,7 +904,7 @@ pub fn fab(
             let full = 56.0;
             let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(full), Sense::click());
             let hover = ctx.animate_bool_with_time_and_easing(
-                egui::Id::new(("atlas-fab-hover", id_salt)),
+                egui::Id::unique(("atlas-fab-hover", id_salt)),
                 response.hovered(),
                 crate::motion::duration(crate::motion::FAST, reduced_motion),
                 crate::motion::standard,

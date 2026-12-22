@@ -27,10 +27,10 @@ impl eframe::App for Fixture {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.route.starts_with("login-reference-checked-") {
-            ctx.data_mut(|data| data.insert_temp(egui::Id::new("login-remember-30"), true));
+            ctx.data_mut(|data| data.insert_temp(egui::Id::unique("login-remember-30"), true));
         }
         if self.route == "alerts-popover" {
-            let id = egui::Id::new("notification-popover-open");
+            let id = egui::Id::unique("notification-popover-open");
             ctx.data_mut(|data| {
                 if data.get_temp::<bool>(id).is_none() {
                     data.insert_temp(id, true);

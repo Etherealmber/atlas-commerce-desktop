@@ -67,6 +67,7 @@ impl TrayHandle {
                 Event::Menu(ID_STATS) => Some(TrayCommand::QuickStats),
                 Event::Menu(ID_QUIT) => Some(TrayCommand::Quit),
                 Event::Menu(_) => None,
+                _ => None,
             })
             .collect()
     }

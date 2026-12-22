@@ -37,7 +37,7 @@ pub(super) fn draw_rail(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette
     if ui
         .interact(
             brand.response.rect,
-            egui::Id::new("sidebar-brand-toggle"),
+            egui::Id::unique("sidebar-brand-toggle"),
             Sense::click(),
         )
         .double_clicked()
@@ -307,7 +307,7 @@ fn rail_row(
     }
     // Last interaction wins for overlapping rectangles, so registering the
     // row click after the overlay widgets keeps the label text clickable.
-    let response = ui.interact(rect, egui::Id::new(("rail-row", label)), Sense::click());
+    let response = ui.interact(rect, egui::Id::unique(("rail-row", label)), Sense::click());
     if collapsed {
         response.on_hover_text(label)
     } else {

@@ -144,7 +144,8 @@ fn draw_delete_confirmation(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Pal
             230.0_f32.min((screen.height() - 32.0).max(1.0)),
         ),
     );
-    if !saving && widgets::scrim_clicked(ui, screen, rect, egui::Id::new("client-delete-scrim")) {
+    if !saving && widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("client-delete-scrim"))
+    {
         app.client_delete = None;
         return;
     }
@@ -930,7 +931,7 @@ fn draw_editor(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(width, 620.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("client-editor-scrim"))
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("client-editor-scrim"))
         && !app
             .client_editor
             .as_ref()

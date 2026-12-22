@@ -18,7 +18,7 @@ struct DockScroll {
 }
 
 fn route_scroll_id(route: Route) -> egui::Id {
-    egui::Id::new(("shell-dock-scroll", format!("{route:?}")))
+    egui::Id::unique(("shell-dock-scroll", format!("{route:?}")))
 }
 
 fn update_dock_scroll(mut state: DockScroll, offset: f32, locked: bool, now: f64) -> DockScroll {
@@ -65,12 +65,12 @@ pub(super) fn record_scroll(app: &AtlasApp, ctx: &egui::Context, offset: f32) {
     let id = route_scroll_id(route);
     let menu_open = app.profile_menu_open
         || ctx.data(|d| {
-            d.get_temp::<bool>(egui::Id::new("notification-popover-open"))
+            d.get_temp::<bool>(egui::Id::unique("notification-popover-open"))
                 .unwrap_or(false)
         });
     let (now, pointer) = ctx.input(|input| (input.time, input.pointer.hover_pos()));
     let hover = ctx
-        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("dock-last-rect")))
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("dock-last-rect")))
         .is_some_and(|rect| pointer.is_some_and(|pos| rect.contains(pos)));
     ctx.data_mut(|d| {
         let previous = d.get_temp::<DockScroll>(id).unwrap_or_default();
@@ -211,11 +211,11 @@ pub(super) fn draw_titlebar(
         .x
         .min(180.0);
     let notifications_open = ctx.data(|d| {
-        d.get_temp::<bool>(egui::Id::new("notification-popover-open"))
+        d.get_temp::<bool>(egui::Id::unique("notification-popover-open"))
             .unwrap_or(false)
     });
     let hover = ctx
-        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("dock-last-rect")))
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("dock-last-rect")))
         .is_some_and(|last| {
             ctx.input(|i| i.pointer.hover_pos())
                 .is_some_and(|pos| last.contains(pos))
@@ -224,7 +224,7 @@ pub(super) fn draw_titlebar(
         .data(|d| d.get_temp::<DockScroll>(route_scroll_id(route)))
         .unwrap_or_default();
     let focus_ids = ctx
-        .data(|d| d.get_temp::<Vec<egui::Id>>(egui::Id::new("dock-focus-ids")))
+        .data(|d| d.get_temp::<Vec<egui::Id>>(egui::Id::unique("dock-focus-ids")))
         .unwrap_or_default();
     let focused = ctx.memory(|memory| memory.focused().is_some_and(|id| focus_ids.contains(&id)));
     let compact =
@@ -233,7 +233,7 @@ pub(super) fn draw_titlebar(
         if compact { 1.0 } else { 0.0 }
     } else {
         ctx.animate_bool_with_time_and_easing(
-            egui::Id::new("dock-compact-animation"),
+            egui::Id::unique("dock-compact-animation"),
             compact,
             crate::motion::duration(crate::motion::FAST, false),
             crate::motion::standard,
@@ -252,7 +252,7 @@ pub(super) fn draw_titlebar(
         egui::pos2((left + right) * 0.5, rect.center().y),
         vec2(width, 58.0),
     );
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("dock-last-rect"), dock));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("dock-last-rect"), dock));
     ui.painter().rect_filled(
         dock.translate(vec2(0.0, 2.0)),
         255.0,
@@ -336,7 +336,7 @@ pub(super) fn draw_titlebar(
                             paint_titlebar_badge(ui, &bell, count);
                         }
                         if bell.clicked() {
-                            let id = egui::Id::new("notification-popover-open");
+                            let id = egui::Id::unique("notification-popover-open");
                             let open = ctx.data_mut(|d| {
                                 let next = !d.get_temp::<bool>(id).unwrap_or(false);
                                 d.insert_temp(id, next);
@@ -384,13 +384,13 @@ pub(super) fn draw_titlebar(
                 if avatar.clicked() {
                     app.profile_menu_open = !app.profile_menu_open;
                     ctx.data_mut(|d| {
-                        d.insert_temp(egui::Id::new("notification-popover-open"), false)
+                        d.insert_temp(egui::Id::unique("notification-popover-open"), false)
                     });
                 }
             }
         });
     });
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new("dock-focus-ids"), focus_ids));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("dock-focus-ids"), focus_ids));
     if app.profile_menu_open && avatar_rect != egui::Rect::NOTHING {
         draw_profile_menu(app, ctx, palette, &avatar_rect);
     }
@@ -528,8 +528,8 @@ fn draw_notifications_popover(
     palette: &Palette,
     anchor: egui::Rect,
 ) {
-    let id = egui::Id::new("notification-popover-open");
-    let area = egui::Area::new(egui::Id::new("notification-popover"))
+    let id = egui::Id::unique("notification-popover-open");
+    let area = egui::Area::new(egui::Id::unique("notification-popover"))
         .fixed_pos(egui::pos2(anchor.right() - 336.0, anchor.bottom() + 8.0))
         .order(egui::Order::Foreground)
         .constrain(true)
@@ -672,10 +672,10 @@ fn draw_profile_menu(
     avatar_rect: &egui::Rect,
 ) {
     let dock = ctx
-        .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("dock-last-rect")))
+        .data(|data| data.get_temp::<egui::Rect>(egui::Id::unique("dock-last-rect")))
         .unwrap_or(*avatar_rect);
     let position = egui::pos2(dock.right() - PROFILE_MENU_WIDTH, dock.bottom() + 8.0);
-    let response = egui::Area::new(egui::Id::new("titlebar-profile-menu"))
+    let response = egui::Area::new(egui::Id::unique("titlebar-profile-menu"))
         .fixed_pos(position)
         .order(egui::Order::Foreground)
         .constrain(true)

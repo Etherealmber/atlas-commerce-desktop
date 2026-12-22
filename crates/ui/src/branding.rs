@@ -64,7 +64,7 @@ fn texture(ui: &Ui, wordmark: bool) -> TextureHandle {
     };
     let ctx = ui.ctx();
     let cached = ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<BrandTextures>(egui::Id::new(CACHE_ID));
+        let cache = data.get_temp_mut_or_default::<BrandTextures>(egui::Id::unique(CACHE_ID));
         which(cache, wordmark).clone()
     });
     if let Some(texture) = cached {
@@ -76,7 +76,7 @@ fn texture(ui: &Ui, wordmark: bool) -> TextureHandle {
     // frame (the splash paints this mark before the window appears).
     let loaded = ctx.load_texture(name, coverage_image(bytes), TextureOptions::LINEAR);
     ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<BrandTextures>(egui::Id::new(CACHE_ID));
+        let cache = data.get_temp_mut_or_default::<BrandTextures>(egui::Id::unique(CACHE_ID));
         which(cache, wordmark).get_or_insert(loaded).clone()
     })
 }
@@ -136,7 +136,7 @@ pub(crate) fn mark_tinted(ui: &Ui, rect: Rect, color: Color32) {
 /// width follows the mask aspect ratio. Tinted for the active theme.
 pub fn lockup(ui: &mut Ui, palette: &Palette, height: f32) {
     let texture = texture(ui, true);
-    let [tex_w, tex_h] = texture.size();
+    let [tex_w, tex_h] = texture.resolution();
     let width = height * tex_w as f32 / tex_h as f32;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     paint_tinted(ui, rect, &texture, brand_color(palette));
@@ -147,7 +147,11 @@ mod tests {
     use super::*;
 
     fn opaque_pixels(image: &ColorImage) -> usize {
-        image.pixels.iter().filter(|pixel| pixel.a() > 200).count()
+        image
+            .pixels()
+            .iter()
+            .filter(|pixel| pixel.a() > 200)
+            .count()
     }
 
     #[test]
@@ -192,22 +196,22 @@ mod tests {
     #[test]
     fn masks_decode_with_their_committed_geometry() {
         let mark = coverage_image(MARK_MASK);
-        assert_eq!(mark.size, [256, 256]);
+        assert_eq!(mark.size(), [256, 256]);
         let wordmark = coverage_image(WORDMARK_MASK);
-        assert_eq!(wordmark.size, [768, 248]);
+        assert_eq!(wordmark.size(), [768, 248]);
         // Both masks carry real artwork while keeping most pixels empty.
         assert!(opaque_pixels(&mark) > 1_000);
-        assert!(opaque_pixels(&mark) < mark.size[0] * mark.size[1] / 2);
+        assert!(opaque_pixels(&mark) < mark.size()[0] * mark.size()[1] / 2);
         assert!(opaque_pixels(&wordmark) > 1_000);
         // The sunburst is an open ring: a point well inside its inner
         // radius stays transparent. The exact centre is not asserted: the
         // 3 o'clock dash's rounded cap reaches close to it in the artwork.
-        let interior = mark.pixels[128 * 256 + 114];
+        let interior = mark.pixels()[128 * 256 + 114];
         assert_eq!(interior.to_tuple(), (0, 0, 0, 0));
         // A fully opaque texel keeps its white source colour; the tint is
         // applied later through the mesh vertex colour. Anti-aliased texels
         // are premultiplied by Color32, so only the alpha-255 case is exact.
-        let opaque = mark.pixels.iter().find(|pixel| pixel.a() == 255).unwrap();
+        let opaque = mark.pixels().iter().find(|pixel| pixel.a() == 255).unwrap();
         assert_eq!((opaque.r(), opaque.g(), opaque.b()), (255, 255, 255));
     }
 }

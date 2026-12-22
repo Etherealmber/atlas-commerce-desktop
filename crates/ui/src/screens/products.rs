@@ -187,7 +187,7 @@ fn draw_product_label(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) 
             300.0_f32.min((screen.height() - 32.0).max(1.0)),
         ),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("product-label-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("product-label-scrim")) {
         if let Some(label) = app.product_label.take() {
             app.product_label_evict = Some(label.uri.clone());
         }
@@ -460,7 +460,7 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
     // The catalogue endpoint is capped at 300 records; these metrics describe
     // the loaded response rather than inventing a server-wide total.
     let products = app.products.data.clone().unwrap_or_default();
-    let filters_id = egui::Id::new("product-catalog-filters");
+    let filters_id = egui::Id::unique("product-catalog-filters");
     let mut filters = ui
         .ctx()
         .data(|data| data.get_temp::<CatalogFilters>(filters_id))
@@ -477,7 +477,7 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         .data_mut(|data| data.insert_temp(filters_id, filters.clone()));
     if filters != previous_filters || app.product_search != previous_query {
         ui.ctx()
-            .data_mut(|data| data.insert_temp(egui::Id::new("products-page-index"), 0_usize));
+            .data_mut(|data| data.insert_temp(egui::Id::unique("products-page-index"), 0_usize));
     }
     // An explicit server search may have replaced the cached list. Clearing
     // the field must reload the catalogue rather than leave a stale subset.
@@ -556,7 +556,7 @@ fn draw_product_tool(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, r
             600.0_f32.min((screen.height() - 32.0).max(1.0)),
         ),
     );
-    let id = egui::Id::new(if report {
+    let id = egui::Id::unique(if report {
         "product-report-scrim"
     } else {
         "product-scan-scrim"
@@ -672,7 +672,7 @@ fn draw_stock_report(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
 
 /// Stable identifier for the catalogue search, including keyboard shortcuts.
 pub(crate) fn product_search_id() -> egui::Id {
-    egui::Id::new("product-search")
+    egui::Id::unique("product-search")
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -879,14 +879,14 @@ fn draw_search(
 }
 
 fn product_list(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette, products: &[Product]) {
-    let page_id = egui::Id::new("products-page-index");
+    let page_id = egui::Id::unique("products-page-index");
     let pages = products.len().div_ceil(20).max(1);
     let mut page = ui
         .ctx()
         .data(|data| data.get_temp::<usize>(page_id))
         .unwrap_or(0)
         .min(pages - 1);
-    let view_id = egui::Id::new("products-card-view");
+    let view_id = egui::Id::unique("products-card-view");
     let mut card_view = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(view_id))
@@ -1512,7 +1512,7 @@ fn draw_history_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette)
             580.0_f32.min((screen.height() - 32.0).max(1.0)),
         ),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("stock-history-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("stock-history-scrim")) {
         app.stock_history = None;
         return;
     }
@@ -2103,7 +2103,7 @@ fn draw_editor(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         vec2(520.0, 560.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
     let locale = app.locale;
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("product-editor-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("product-editor-scrim")) {
         if app
             .product_editor
             .as_ref()
@@ -2553,7 +2553,7 @@ fn draw_stock_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
             460.0_f32.min((screen.height() - 32.0).max(1.0)),
         ),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("stock-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("stock-scrim")) {
         app.stock_dialog = None;
         return;
     }

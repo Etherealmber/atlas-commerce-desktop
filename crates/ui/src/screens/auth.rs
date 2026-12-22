@@ -1040,7 +1040,7 @@ fn draw_otp_step(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
                 }
                 ui.horizontal(|ui| {
                     ui.add_space((shake + 8.0).max(0.0));
-                    let id = egui::Id::new("login-otp-code");
+                    let id = egui::Id::unique("login-otp-code");
                     let response = ui.add_sized(
                         [260.0, 56.0],
                         egui::TextEdit::singleline(&mut app.login.otp)

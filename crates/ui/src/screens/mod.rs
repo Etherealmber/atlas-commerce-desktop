@@ -130,7 +130,7 @@ pub fn notices(app: &mut AtlasApp, ui: &mut Ui, palette: &Palette) {
                     // the reserved width keeps text clear of the floating
                     // scrollbar at the right edge.
                     egui::ScrollArea::vertical()
-                        .id_salt(egui::Id::new(("notice-scroll", index)))
+                        .id_salt(egui::Id::unique(("notice-scroll", index)))
                         .max_height(inner_height)
                         .show(ui, |ui| {
                             ui.set_width(wrap_width - SCROLLBAR_RESERVE);

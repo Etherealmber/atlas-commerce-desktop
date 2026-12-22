@@ -705,7 +705,7 @@ fn draw_editor(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(520.0, 620.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("expense-editor-scrim"))
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("expense-editor-scrim"))
         && !app
             .expense_editor
             .as_ref()

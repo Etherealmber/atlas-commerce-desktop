@@ -348,7 +348,7 @@ fn category_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(480.0, 380.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("category-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("category-scrim")) {
         app.category_editor = None;
         return;
     }
@@ -425,7 +425,7 @@ fn unit_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(480.0, 360.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("unit-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("unit-scrim")) {
         app.unit_editor = None;
         return;
     }

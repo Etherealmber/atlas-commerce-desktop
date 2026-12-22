@@ -29,7 +29,7 @@ use crate::widgets;
 
 /// The fixed egui id of the palette's filter field, used to hand it focus.
 fn input_id() -> egui::Id {
-    egui::Id::new("command-palette-input")
+    egui::Id::unique("command-palette-input")
 }
 
 /// Releases whatever widget currently holds keyboard focus. Requesting the
@@ -228,7 +228,7 @@ pub fn handle_shortcuts(app: &mut AtlasApp, ctx: &egui::Context) {
 
     // Escape always wins: dialog → palette → popover → editor → text focus.
     if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-        let notification_id = egui::Id::new("notification-popover-open");
+        let notification_id = egui::Id::unique("notification-popover-open");
         let notification_open =
             ctx.data(|data| data.get_temp::<bool>(notification_id).unwrap_or(false));
         if notification_open && !app.modal_open() && !app.palette_open && !app.profile_menu_open {
@@ -427,7 +427,7 @@ pub fn draw_palette(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &egui::Context, 
     // press, and palette rows (registered later) win inside the card.
     let backdrop = ui.interact(
         screen,
-        egui::Id::new("command-palette-backdrop"),
+        egui::Id::unique("command-palette-backdrop"),
         Sense::click(),
     );
     let pressed_outside = ctx.input(|input| {

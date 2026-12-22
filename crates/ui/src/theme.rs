@@ -410,7 +410,7 @@ fn apply_to_style(style: &mut Style, palette: &Palette, reduced_motion: bool) {
         palette.surface
     };
     visuals.faint_bg_color = palette.surface;
-    visuals.code_bg_color = palette.surface;
+    visuals.code.bg_color = palette.surface;
     visuals.override_text_color = Some(palette.text);
     visuals.weak_text_color = Some(palette.secondary);
     visuals.hyperlink_color = palette.accent;
@@ -430,7 +430,8 @@ fn apply_to_style(style: &mut Style, palette: &Palette, reduced_motion: bool) {
     visuals.menu_corner_radius = CornerRadius::same(RADIUS_CONTROL);
     visuals.window_shadow = egui::Shadow::NONE;
     visuals.popup_shadow = egui::Shadow::NONE;
-    visuals.striped = false;
+    visuals.grid.striped = false;
+    visuals.table.striped = false;
     // A 2 px accent caret reads better than the default 1 px muted bar.
     visuals.text_cursor.stroke = Stroke::new(2.0, palette.accent);
     visuals.slider_trailing_fill = true;

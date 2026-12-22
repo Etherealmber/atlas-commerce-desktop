@@ -77,7 +77,7 @@ fn settings_search_matches(needle: &str, source: &str, translated: &str) -> bool
 fn search_anchor(ui: &mut egui::Ui, palette: &Palette, locale: Locale, key: &'static str) {
     let target = ui
         .ctx()
-        .data(|data| data.get_temp::<String>(egui::Id::new(SEARCH_TARGET_ID)));
+        .data(|data| data.get_temp::<String>(egui::Id::unique(SEARCH_TARGET_ID)));
     if target.as_deref() == Some(key) {
         let response = ui.label(
             RichText::new(crate::i18n::gettext(locale, key))
@@ -85,27 +85,27 @@ fn search_anchor(ui: &mut egui::Ui, palette: &Palette, locale: Locale, key: &'st
                 .color(palette.copper),
         );
         let should_scroll = ui.ctx().data(|data| {
-            data.get_temp::<bool>(egui::Id::new(SEARCH_SCROLL_ID))
+            data.get_temp::<bool>(egui::Id::unique(SEARCH_SCROLL_ID))
                 .unwrap_or(false)
         });
         if should_scroll {
             response.scroll_to_me(Some(egui::Align::Center));
             ui.ctx()
-                .data_mut(|data| data.insert_temp(egui::Id::new(SEARCH_SCROLL_ID), false));
+                .data_mut(|data| data.insert_temp(egui::Id::unique(SEARCH_SCROLL_ID), false));
         }
     }
 }
 
 pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &Context, palette: &Palette) {
     let mut active = ctx
-        .data(|data| data.get_temp::<SettingsPanel>(egui::Id::new(PANEL_ID)))
+        .data(|data| data.get_temp::<SettingsPanel>(egui::Id::unique(PANEL_ID)))
         .unwrap_or_default();
     let previous_panel = active;
     let first_frame = !ctx.data(|data| {
-        data.get_temp::<bool>(egui::Id::new(SETTINGS_OPEN_ID))
+        data.get_temp::<bool>(egui::Id::unique(SETTINGS_OPEN_ID))
             .unwrap_or(false)
     });
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(SETTINGS_OPEN_ID), true));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SETTINGS_OPEN_ID), true));
     match app.settings_focus {
         SettingsFocus::Profile => active = SettingsPanel::Profile,
         SettingsFocus::Agent => active = SettingsPanel::Agent,
@@ -175,7 +175,7 @@ pub fn draw(app: &mut AtlasApp, ui: &mut egui::Ui, ctx: &Context, palette: &Pale
     {
         app.check_for_updates(false);
     }
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(PANEL_ID), active));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(PANEL_ID), active));
 }
 
 fn settings_navigation(
@@ -186,7 +186,7 @@ fn settings_navigation(
     active: &mut SettingsPanel,
 ) {
     let mut query = ctx
-        .data(|data| data.get_temp::<String>(egui::Id::new(SEARCH_ID)))
+        .data(|data| data.get_temp::<String>(egui::Id::unique(SEARCH_ID)))
         .unwrap_or_default();
     let search_width = ui.available_width();
     widgets::search_field(
@@ -195,7 +195,7 @@ fn settings_navigation(
         t!(app.locale, "Search settings"),
         search_width,
     );
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(SEARCH_ID), query.clone()));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SEARCH_ID), query.clone()));
     ui.add_space(10.0);
     let name = app
         .session
@@ -366,7 +366,7 @@ fn settings_navigation(
                         if secondary_button(ui, label, palette) {
                             *active = panel;
                             ctx.data_mut(|data| {
-                                data.insert_temp(egui::Id::new(SEARCH_TARGET_ID), String::new());
+                                data.insert_temp(egui::Id::unique(SEARCH_TARGET_ID), String::new());
                             });
                         }
                     }
@@ -383,8 +383,8 @@ fn settings_navigation(
                     if secondary_button(ui, label, palette) {
                         *active = panel;
                         ctx.data_mut(|data| {
-                            data.insert_temp(egui::Id::new(SEARCH_TARGET_ID), key.to_owned());
-                            data.insert_temp(egui::Id::new(SEARCH_SCROLL_ID), true);
+                            data.insert_temp(egui::Id::unique(SEARCH_TARGET_ID), key.to_owned());
+                            data.insert_temp(egui::Id::unique(SEARCH_SCROLL_ID), true);
                         });
                     }
                 }
@@ -1409,7 +1409,7 @@ pub(super) fn draw_created_key_modal(app: &mut AtlasApp, ui: &mut egui::Ui, pale
     let width = 480.0;
     let height = 250.0;
     let rect = egui::Rect::from_center_size(screen.center(), egui::vec2(width, height));
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("created-key-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("created-key-scrim")) {
         app.created_key = None;
         return;
     }

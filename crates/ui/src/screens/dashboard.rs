@@ -52,7 +52,7 @@ fn french_date(date: NaiveDate) -> String {
 }
 
 fn draw_dashboard(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
-    let period_id = egui::Id::new("dashboard-period-months");
+    let period_id = egui::Id::unique("dashboard-period-months");
     let mut months = ui
         .ctx()
         .data(|data| data.get_temp::<usize>(period_id))

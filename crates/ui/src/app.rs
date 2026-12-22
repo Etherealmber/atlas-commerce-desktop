@@ -2082,6 +2082,7 @@ impl AtlasApp {
                     self.save_session();
                     ack.done();
                 }
+                _ => {}
             }
         }
     }
@@ -2459,7 +2460,7 @@ impl eframe::App for EframeShell {
         let ctx = ui.ctx().clone();
         let palette = screen_palette(self.held.palette(&ctx), self.held.screen.clone());
         if !matches!(self.held.screen, Screen::Shell(_)) && fastframe_titlebar::enabled() {
-            egui::Panel::top(egui::Id::new("auth-titlebar"))
+            egui::Panel::top(egui::Id::unique("auth-titlebar"))
                 .exact_size(48.0)
                 .resizable(false)
                 .show_separator_line(false)

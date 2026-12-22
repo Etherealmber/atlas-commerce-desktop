@@ -37,7 +37,7 @@ fn filled_button(ui: &mut egui::Ui, text: &str, style: FilledStyle, enabled: boo
         if std::env::var_os("ATLAS_FIXTURE_WIZARD").is_some() && matches!(text, "Suivant" | "Next")
         {
             let center = response.rect.center();
-            let id = egui::Id::new("fixture-wizard-next-position");
+            let id = egui::Id::unique("fixture-wizard-next-position");
             if ui.ctx().data(|data| data.get_temp::<egui::Pos2>(id)) != Some(center) {
                 ui.ctx().data_mut(|data| data.insert_temp(id, center));
                 println!("FIXTURE_NEXT_POSITION {:.0} {:.0}", center.x, center.y);
@@ -116,7 +116,7 @@ pub fn danger_button(
 const REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub(crate) fn refresh_cooldown_ready(ctx: &egui::Context) -> bool {
-    let id = egui::Id::new("manual-refresh-last-start");
+    let id = egui::Id::unique("manual-refresh-last-start");
     ctx.data(|data| data.get_temp::<std::time::Instant>(id))
         .is_none_or(|at| at.elapsed() >= REFRESH_COOLDOWN)
 }
@@ -127,7 +127,7 @@ pub(crate) fn claim_refresh(ctx: &egui::Context) -> bool {
     }
     ctx.data_mut(|data| {
         data.insert_temp(
-            egui::Id::new("manual-refresh-last-start"),
+            egui::Id::unique("manual-refresh-last-start"),
             std::time::Instant::now(),
         )
     });
@@ -166,7 +166,7 @@ mod cooldown_tests {
         assert!(claim_refresh(&second));
         first.data_mut(|data| {
             data.insert_temp(
-                egui::Id::new("manual-refresh-last-start"),
+                egui::Id::unique("manual-refresh-last-start"),
                 std::time::Instant::now() - REFRESH_COOLDOWN,
             )
         });

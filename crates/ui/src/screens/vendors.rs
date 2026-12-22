@@ -384,7 +384,7 @@ fn draw_editor(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(520.0, 560.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("vendor-editor-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("vendor-editor-scrim")) {
         app.vendor_editor = None;
         return;
     }
