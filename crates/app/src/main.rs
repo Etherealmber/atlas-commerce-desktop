@@ -109,6 +109,7 @@ fn main() -> eframe::Result<()> {
             log::info!("Atlas Commerce Desktop is already running");
             return Ok(());
         }
+        _ => anyhow::bail!("Unknown single-instance claim result"),
     };
 
     // 3. Folders and logging.

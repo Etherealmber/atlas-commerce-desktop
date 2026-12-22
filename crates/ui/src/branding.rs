@@ -196,12 +196,12 @@ mod tests {
     #[test]
     fn masks_decode_with_their_committed_geometry() {
         let mark = coverage_image(MARK_MASK);
-        assert_eq!(mark.size(), [256, 256]);
+        assert_eq!(mark.resolution(), [256, 256]);
         let wordmark = coverage_image(WORDMARK_MASK);
-        assert_eq!(wordmark.size(), [768, 248]);
+        assert_eq!(wordmark.resolution(), [768, 248]);
         // Both masks carry real artwork while keeping most pixels empty.
         assert!(opaque_pixels(&mark) > 1_000);
-        assert!(opaque_pixels(&mark) < mark.size()[0] * mark.size()[1] / 2);
+        assert!(opaque_pixels(&mark) < mark.resolution()[0] * mark.resolution()[1] / 2);
         assert!(opaque_pixels(&wordmark) > 1_000);
         // The sunburst is an open ring: a point well inside its inner
         // radius stays transparent. The exact centre is not asserted: the

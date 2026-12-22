@@ -669,7 +669,7 @@ fn draw_content(
                 _ => {}
             }
         });
-    topbar::record_scroll(app, ctx, scroll.state.offset().y);
+    topbar::record_scroll(app, ctx, scroll.state.clamped_offset().y);
 }
 
 /// Results are explicitly scoped: products are server-filtered (max 200),
