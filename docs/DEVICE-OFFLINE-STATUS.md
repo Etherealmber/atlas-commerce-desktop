@@ -101,9 +101,12 @@ plaintext `LocalStore::put` rejects a small denylist of credential-shaped JSON
 object keys and record kinds, recursively including nested arrays and objects.
 This is only an accidental-misuse guard: free-text values, IDs, encoded data,
 unknown keys and records or journals already on disk can still contain secrets.
-It does **not enforce credential exclusion**. Keep the store disconnected; no
-new IPC or encrypted-store interface accepts credential payloads, and
-credentials must remain in the OS vault.
+It does **not enforce credential exclusion**. Denylist rejections return the
+same generic `StoreError::InvalidRecord` used for malformed records; no rejected
+content is included in that error. There is no LocalStore-to-IPC error mapping:
+the placeholder IPC always responds unsupported and is not wired to storage.
+Keep the store disconnected; no new IPC or encrypted-store interface accepts
+credential payloads, and credentials must remain in the OS vault.
 
 ### Proposed file and backup boundary (not implemented)
 

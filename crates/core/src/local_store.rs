@@ -654,6 +654,43 @@ mod tests {
     }
 
     #[test]
+    fn credential_guard_checks_nested_arrays_case_and_escaped_object_keys() {
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        for document in [
+            r#"{"outer":[[{}, {"inner":{"PaSsWoRd":"fixture"}}]]}"#,
+            r#"[{"safe":[{"ACCESS_token":"fixture"}]}]"#,
+            r#"{"x":{"aPi-KeY":"fixture"}}"#,
+            r#"{"x":[{"SESSION SECRET":"fixture"}]}"#,
+            r#"{"x":{"\u0070assword":"fixture"}}"#,
+        ] {
+            let error = store
+                .put("product", "p1", None, Some(document))
+                .unwrap_err();
+            assert!(matches!(error, StoreError::InvalidRecord));
+            assert_eq!(error.to_string(), "Invalid local record");
+        }
+        for kind in ["PASSWORD", "Access-Token", "Session_Secret"] {
+            assert!(matches!(
+                store.put(kind, "p1", None, Some("{}")),
+                Err(StoreError::InvalidRecord)
+            ));
+        }
+        assert!(store.get("product", "p1").unwrap().is_none());
+        assert!(store.journal_after(0, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn credential_guard_does_not_inspect_free_text_or_encoded_values() {
+        // Synthetic, non-secret fixtures demonstrate a known limitation, not
+        // permission to place credentials in the plaintext database.
+        let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let document = r#"{"note":"password=synthetic-fixture","encoded":"cGFzc3dvcmQ6Zml4dHVyZQ==","cGFzc3dvcmQ=":"fixture"}"#;
+        let record = store.put("product", "p1", None, Some(document)).unwrap();
+        assert_eq!(record.document.as_deref(), Some(document));
+        assert_eq!(store.journal_after(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
     fn credential_guard_does_not_prevent_deleting_legacy_records() {
         let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
         store.connection.execute("INSERT INTO local_records(kind,record_id,revision,document) VALUES ('token','old',1,'{}')", []).unwrap();

@@ -122,6 +122,58 @@ mod tests {
     }
 
     #[test]
+    fn login_and_session_placeholders_have_stable_fail_closed_wire_shapes() {
+        for (operation, name) in [
+            (RequestKind::BeginLogin, "begin_login"),
+            (RequestKind::GetSessionStatus, "get_session_status"),
+        ] {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: 42,
+                operation,
+            };
+            let wire = format!(r#"{{"version":1,"id":42,"operation":"{name}"}}"#);
+            assert_eq!(serde_json::to_string(&request).unwrap(), wire);
+            let parsed = parse_request(wire.as_bytes()).unwrap();
+            assert_eq!(parsed, request);
+            let response = unsupported_response(&parsed);
+            let response_wire = r#"{"version":1,"id":42,"status":"unsupported"}"#;
+            assert_eq!(serde_json::to_string(&response).unwrap(), response_wire);
+            assert_eq!(
+                serde_json::from_str::<Response>(response_wire).unwrap(),
+                response
+            );
+            assert!(
+                serde_json::from_str::<Response>(
+                    r#"{"version":1,"id":42,"status":"unsupported","token":"fixture"}"#
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn login_and_session_parse_errors_fail_closed_without_echoing_payloads() {
+        for name in ["begin_login", "get_session_status"] {
+            let unknown_field = format!(
+                r#"{{"version":1,"id":42,"operation":"{name}","password":"fixture-value"}}"#
+            );
+            let error = parse_request(unknown_field.as_bytes()).unwrap_err();
+            assert_eq!(error, ContractError::InvalidRequest);
+            assert_eq!(error.to_string(), "invalid IPC request");
+            let future_version = format!(r#"{{"version":2,"id":42,"operation":"{name}"}}"#);
+            let error = parse_request(future_version.as_bytes()).unwrap_err();
+            assert_eq!(error, ContractError::UnsupportedVersion);
+            assert_eq!(error.to_string(), "unsupported IPC version");
+        }
+        assert_eq!(parse_request(&[0xff]), Err(ContractError::InvalidRequest));
+        assert_eq!(
+            parse_request(&vec![b'x'; MAX_REQUEST_BYTES + 1]),
+            Err(ContractError::InvalidRequest)
+        );
+    }
+
+    #[test]
     fn rejects_extra_fields_unknown_operations_versions_and_oversized_payloads() {
         for input in [
             r#"{"version":1,"id":1,"operation":"get_capabilities","token":"fixture"}"#,
