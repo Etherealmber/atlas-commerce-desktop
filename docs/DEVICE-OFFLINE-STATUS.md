@@ -177,7 +177,7 @@ exemption for other advisories.
 | Restart after edits/deletion | Partial primitive tests passed in CI `50695043545` | Full app must preserve all records, tombstones and journal |
 | Reconnect and replay with backoff/idempotency | Not implemented | Server-backed contract tests, duplicate and crash/retry cases |
 | Conflict detection and resolution | Local revision check only | Remote conflicts presented and resolved without silent data loss |
-| Backup and restore | Not implemented | Consistent backup, restore into clean app, integrity and permissions checks |
+| Backup and restore | Preferences-only in-memory primitive passed in CI `51004679660` on Linux, macOS and Windows; full backup not implemented | Consistent full backup, restore into clean app, integrity and permissions checks |
 | Embedded frontend offline, all platforms | Not implemented | Windows, macOS, Linux packaged cold boot and no external dependencies |
 | UI parity in light/dark and scroll slices | Not measured | Reference-based screenshot and interaction comparisons |
 

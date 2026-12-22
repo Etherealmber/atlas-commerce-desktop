@@ -804,6 +804,17 @@ mod tests {
                 Some(r#"{"name":"excluded-person-fixture-2719"}"#),
             )
             .unwrap();
+        store
+            .put(
+                "unknown",
+                "deleted-record",
+                None,
+                Some(r#"{"secret":"deleted-fixture-marker-9241"}"#),
+            )
+            .unwrap();
+        store
+            .put("unknown", "deleted-record", Some(1), None)
+            .unwrap();
         let preferences = LocalPreferences {
             theme: LocalTheme::Dark,
             language: LocalLanguage::English,
@@ -813,6 +824,7 @@ mod tests {
         let snapshot = store.export_display_preferences_snapshot().unwrap();
         for excluded in [
             "private-fixture-marker-3927",
+            "deleted-fixture-marker-9241",
             "excluded-person-fixture-2719",
             "mutation_journal",
             "sensitive-record",
@@ -848,6 +860,18 @@ mod tests {
             })
             .unwrap();
         assert_eq!(original, 1);
+    }
+
+    #[test]
+    fn snapshot_fails_closed_inside_existing_transaction() {
+        let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let transaction = store.connection.unchecked_transaction().unwrap();
+        assert!(matches!(
+            store.export_display_preferences_snapshot(),
+            Err(StoreError::Database(_))
+        ));
+        transaction.rollback().unwrap();
+        assert!(store.export_display_preferences_snapshot().is_ok());
     }
 
     #[test]
