@@ -280,14 +280,8 @@ fn main() -> eframe::Result<()> {
     fastframe_titlebar::set_enabled(titlebar_enabled);
 
     let start_hidden = cli.start_hidden && cli.link.is_none() && tray_available;
-    // Only macOS mutates the shell afterwards (its AppKit idle callback).
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut shell = Shell::new(app, &shell_waker).start_hidden(start_hidden);
-    // AppKit only runs its status-item menu inside its own event loop.
-    #[cfg(target_os = "macos")]
-    {
-        shell = shell.idle(fastframe_tray::idle);
-    }
+    // The shell pumps AppKit during headless sleep on macOS.
+    let shell = Shell::new(app, &shell_waker).start_hidden(start_hidden);
 
     log::info!("Startup: entering desktop shell (start hidden: {start_hidden})");
     shell.run(move |lease| {
