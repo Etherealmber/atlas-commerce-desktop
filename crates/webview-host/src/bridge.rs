@@ -311,12 +311,13 @@ mod tests {
             .await;
         assert_eq!(capabilities.status, ResponseStatus::Ok);
         assert_eq!(capabilities.capabilities, Some(Capabilities::wired()));
+        let login_password = format!("fixture-password-{}", std::process::id());
         let login = bridge
             .handle(Request::Login {
                 version: PROTOCOL_VERSION,
                 id: 2,
                 username: "owner".into(),
-                password: "fictional-password".into(),
+                password: login_password.clone(),
             })
             .await;
         assert_eq!(login.status, ResponseStatus::Ok);
@@ -331,7 +332,7 @@ mod tests {
         );
         let json = String::from_utf8(login.to_json().unwrap()).unwrap();
         assert!(!json.contains("fictional-session-token"));
-        assert!(!json.contains("fictional-password"));
+        assert!(!json.contains(&login_password));
         assert_eq!(
             vault
                 .0
@@ -376,12 +377,13 @@ mod tests {
         );
         let vault = Arc::new(MemoryVault::default());
         let mut bridge = DesktopBridge::with_vault(&url, "fixture-fingerprint", vault).unwrap();
+        let wrong_password = format!("wrong-password-{}", std::process::id());
         let response = bridge
             .handle(Request::Login {
                 version: PROTOCOL_VERSION,
                 id: 5,
                 username: "owner".into(),
-                password: "wrong".into(),
+                password: wrong_password,
             })
             .await;
         assert_eq!(response.status, ResponseStatus::Error);
