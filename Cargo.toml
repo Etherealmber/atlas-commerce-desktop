@@ -11,6 +11,7 @@ members = [
     "crates/api",
     "crates/ui",
     "crates/webview-linux",
+    "crates/webview-host",
     "crates/app",
 ]
 

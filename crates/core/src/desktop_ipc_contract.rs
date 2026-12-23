@@ -1,115 +1,305 @@
-//! Provisional, disconnected desktop IPC types.
+//! Typed JSON contract for the local WebView ↔ Rust desktop bridge.
 //!
-//! The pinned web app does not yet implement this contract. No transport,
-//! WebView, origin validation, authorization, dispatcher to storage or vault,
-//! or frontend compatibility is provided by this module.
+//! The bridge is served only from the WebView's local custom-scheme origin.
+//! It carries credentials only in the in-memory login/OTP request and never
+//! returns a session token to the frontend. Rust remains responsible for
+//! origin checks, limits, error mapping, OS-vault storage and logging policy.
+//! The pinned `web/atlas-commerce` frontend does not yet implement a desktop
+//! adapter, so these shapes do not by themselves establish an end-to-end
+//! production login.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
-/// Experimental protocol revision, not yet negotiated with the web app.
-pub const PROTOCOL_VERSION: u16 = 1;
-/// Limit parsing before deserialization; the host must impose its own limits too.
+/// Versioned wire revision for the typed bridge. Bumped after the placeholder
+/// protocol to distinguish the real login/session operations.
+pub const PROTOCOL_VERSION: u16 = 2;
+/// Reject large bodies before JSON parsing.
 pub const MAX_REQUEST_BYTES: usize = 4096;
+/// Bound the serialized response before the host sends it.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
-/// Facts about the current build's WebView integration. Both flags remain
-/// false because the pinned `web/atlas-commerce` `dist/` is not mounted and no
-/// live login IPC round trip is wired or tested end to end yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IntegrationReadiness {
-    /// The pinned local `dist/` is actually served in a WebView.
-    pub web_dist_mounted: bool,
-    /// Login requests reach a real, origin-checked host and return a session
-    /// through a validated round trip.
-    pub live_login_ipc: bool,
+/// Operations accepted by the mounted-app bridge.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum Request {
+    GetCapabilities {
+        version: u16,
+        id: u64,
+    },
+    Login {
+        version: u16,
+        id: u64,
+        username: String,
+        password: String,
+    },
+    VerifyOtp {
+        version: u16,
+        id: u64,
+        code: String,
+    },
+    GetSessionStatus {
+        version: u16,
+        id: u64,
+    },
+    Logout {
+        version: u16,
+        id: u64,
+    },
 }
 
-impl IntegrationReadiness {
-    /// Truthful readiness for this provisional contract revision.
-    pub const CURRENT: Self = Self {
-        web_dist_mounted: false,
-        live_login_ipc: false,
-    };
+impl fmt::Debug for Request {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Request({}, id={})", self.operation(), self.id())
+    }
 }
 
-/// Non-secret placeholder operations; none is currently implemented.
-/// The pinned web frontend does not currently send these IPC messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestKind {
-    /// Ask what a future host supports.
-    GetCapabilities,
-    /// Ask for non-secret display preferences.
-    GetDisplayPreferences,
-    /// Ask a future host to initiate login; no credentials are carried here.
-    BeginLogin,
-    /// Ask a future host about session status; no token is returned here.
-    GetSessionStatus,
+impl Request {
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::GetCapabilities { id, .. }
+            | Self::Login { id, .. }
+            | Self::VerifyOtp { id, .. }
+            | Self::GetSessionStatus { id, .. }
+            | Self::Logout { id, .. } => *id,
+        }
+    }
+
+    #[must_use]
+    pub fn version(&self) -> u16 {
+        match self {
+            Self::GetCapabilities { version, .. }
+            | Self::Login { version, .. }
+            | Self::VerifyOtp { version, .. }
+            | Self::GetSessionStatus { version, .. }
+            | Self::Logout { version, .. } => *version,
+        }
+    }
+
+    #[must_use]
+    pub fn operation(&self) -> &'static str {
+        match self {
+            Self::GetCapabilities { .. } => "get_capabilities",
+            Self::Login { .. } => "login",
+            Self::VerifyOtp { .. } => "verify_otp",
+            Self::GetSessionStatus { .. } => "get_session_status",
+            Self::Logout { .. } => "logout",
+        }
+    }
 }
 
-/// A request envelope with no arbitrary data, credentials, or file paths.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Request {
-    /// Protocol revision requested by the frontend.
-    pub version: u16,
-    /// Caller-supplied correlation number, not an authorization token.
-    pub id: u64,
-    /// One explicitly enumerated operation.
-    pub operation: RequestKind,
-}
-
-/// Placeholder result. No request currently reaches any backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResponseStatus {
-    /// The requested operation has not been implemented.
-    Unsupported,
-}
-
-/// A response containing only a correlation number and a generic status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Response {
-    /// Protocol revision of this placeholder response.
-    pub version: u16,
-    /// Correlation number copied from the request.
-    pub id: u64,
-    /// Generic response without sensitive diagnostic details.
-    pub status: ResponseStatus,
-}
-
-/// Parse errors deliberately omit untrusted input.
+/// Parse errors deliberately omit untrusted input and credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ContractError {
-    /// Message is too large, malformed, or contains an unsupported operation.
     #[error("invalid IPC request")]
     InvalidRequest,
-    /// The requested version has not been defined.
     #[error("unsupported IPC version")]
     UnsupportedVersion,
 }
 
-/// Parse the experimental envelope only. This is not an origin or frame check.
+fn allowed_keys(operation: &str) -> Option<&'static [&'static str]> {
+    match operation {
+        "get_capabilities" => Some(&["version", "id", "operation"]),
+        "login" => Some(&["version", "id", "operation", "username", "password"]),
+        "verify_otp" => Some(&["version", "id", "operation", "code"]),
+        "get_session_status" => Some(&["version", "id", "operation"]),
+        "logout" => Some(&["version", "id", "operation"]),
+        _ => None,
+    }
+}
+
+/// Parse and validate one request envelope. Unknown fields, operations or
+/// credentials in the wrong operation are refused before any dispatch.
+///
+/// # Errors
+/// The envelope is oversized, malformed, has an unsupported version or fails
+/// operation-specific field bounds.
 pub fn parse_request(bytes: &[u8]) -> Result<Request, ContractError> {
-    if bytes.len() > MAX_REQUEST_BYTES {
+    if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {
         return Err(ContractError::InvalidRequest);
     }
-    let request: Request =
+    let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| ContractError::InvalidRequest)?;
-    if request.version != PROTOCOL_VERSION {
+    let object = value.as_object().ok_or(ContractError::InvalidRequest)?;
+    let operation = object
+        .get("operation")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ContractError::InvalidRequest)?;
+    let allowed = allowed_keys(operation).ok_or(ContractError::InvalidRequest)?;
+    if object
+        .keys()
+        .any(|key| !allowed.iter().any(|allowed| allowed == key))
+    {
+        return Err(ContractError::InvalidRequest);
+    }
+    let version = object
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .ok_or(ContractError::InvalidRequest)?;
+    if version != PROTOCOL_VERSION {
         return Err(ContractError::UnsupportedVersion);
+    }
+    let request: Request =
+        serde_json::from_value(value).map_err(|_| ContractError::InvalidRequest)?;
+    match &request {
+        Request::Login {
+            username, password, ..
+        } if username.trim().is_empty()
+            || username.len() > 512
+            || username.chars().any(char::is_control)
+            || password.is_empty()
+            || password.len() > 1024 =>
+        {
+            return Err(ContractError::InvalidRequest);
+        }
+        Request::VerifyOtp { code, .. } if code.trim().is_empty() || code.len() > 32 => {
+            return Err(ContractError::InvalidRequest);
+        }
+        _ => {}
     }
     Ok(request)
 }
 
-/// Return a fail-closed placeholder; this does not dispatch to any backend.
-#[must_use]
-pub fn unsupported_response(request: &Request) -> Response {
-    Response {
-        version: PROTOCOL_VERSION,
-        id: request.id,
-        status: ResponseStatus::Unsupported,
+/// Stable response status. Transport errors are still JSON envelopes so the
+/// frontend never has to parse backend exception text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseStatus {
+    Ok,
+    Error,
+}
+
+/// Non-secret authenticated session projection returned to the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SessionState {
+    Anonymous,
+    Authenticated {
+        username: String,
+        role: String,
+        #[serde(default)]
+        display_name: String,
+        server_url: String,
+    },
+}
+
+/// Capability advertisement; real operations are advertised only by a host
+/// that actually wires them. The default host implementation advertises the
+/// operations implemented in this PR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub login: bool,
+    pub verify_otp: bool,
+    pub logout: bool,
+    pub session_status: bool,
+}
+
+impl Capabilities {
+    #[must_use]
+    pub const fn wired() -> Self {
+        Self {
+            login: true,
+            verify_otp: true,
+            logout: true,
+            session_status: true,
+        }
     }
+}
+
+/// Allowlisted frontend-facing error classification. Backend transport text,
+/// paths, tokens and server payloads never cross this contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidCredentials,
+    OtpRequired,
+    InvalidOtp,
+    RateLimited,
+    VaultUnavailable,
+    Transport,
+    Timeout,
+    Cancelled,
+    Internal,
+}
+
+/// Correlation response. `session` is present for login, OTP verification and
+/// session status; `capabilities` is present for capability queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    pub version: u16,
+    pub id: u64,
+    pub status: ResponseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorCode>,
+}
+
+impl Response {
+    #[must_use]
+    pub fn ok(id: u64, session: Option<SessionState>) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            id,
+            status: ResponseStatus::Ok,
+            session,
+            capabilities: None,
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn capabilities(id: u64, capabilities: Capabilities) -> Self {
+        Self {
+            capabilities: Some(capabilities),
+            ..Self::ok(id, None)
+        }
+    }
+
+    #[must_use]
+    pub fn error(id: u64, error: ErrorCode) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            id,
+            status: ResponseStatus::Error,
+            session: None,
+            capabilities: None,
+            error: Some(error),
+        }
+    }
+
+    /// Bounded serialization used by the custom-scheme handler.
+    ///
+    /// # Errors
+    /// Serialization fails or the response exceeds `MAX_RESPONSE_BYTES`.
+    pub fn to_json(&self) -> Result<Vec<u8>, &'static str> {
+        let bytes = serde_json::to_vec(self).map_err(|_| "response serialization failed")?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return Err("response too large");
+        }
+        Ok(bytes)
+    }
+}
+
+/// Facts about the current build's WebView integration. These stay false until
+/// the real host has been exercised end to end; adding Rust code alone does not
+/// flip them. See docs/DEVICE-OFFLINE-STATUS.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegrationReadiness {
+    pub web_dist_mounted: bool,
+    pub live_login_ipc: bool,
+}
+
+impl IntegrationReadiness {
+    pub const CURRENT: Self = Self {
+        web_dist_mounted: false,
+        live_login_ipc: false,
+    };
 }
 
 #[cfg(test)]
@@ -117,99 +307,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_round_trip_and_fail_closed_response() {
-        for operation in [
-            RequestKind::GetCapabilities,
-            RequestKind::GetDisplayPreferences,
-            RequestKind::BeginLogin,
-            RequestKind::GetSessionStatus,
-        ] {
-            let request = Request {
+    fn all_operations_round_trip_over_the_typed_wire() {
+        let requests = [
+            Request::GetCapabilities {
                 version: PROTOCOL_VERSION,
-                id: 7,
-                operation,
-            };
-            let parsed = parse_request(&serde_json::to_vec(&request).unwrap()).unwrap();
-            assert_eq!(parsed, request);
-            let response = unsupported_response(&parsed);
-            assert_eq!(response.status, ResponseStatus::Unsupported);
-            assert_eq!(
-                serde_json::from_slice::<Response>(&serde_json::to_vec(&response).unwrap())
-                    .unwrap(),
-                response
-            );
+                id: 1,
+            },
+            Request::Login {
+                version: PROTOCOL_VERSION,
+                id: 2,
+                username: "owner".to_owned(),
+                password: "fixture-password".to_owned(),
+            },
+            Request::VerifyOtp {
+                version: PROTOCOL_VERSION,
+                id: 3,
+                code: "123456".to_owned(),
+            },
+            Request::GetSessionStatus {
+                version: PROTOCOL_VERSION,
+                id: 4,
+            },
+            Request::Logout {
+                version: PROTOCOL_VERSION,
+                id: 5,
+            },
+        ];
+        for request in requests {
+            let bytes = serde_json::to_vec(&request).unwrap();
+            assert_eq!(parse_request(&bytes).unwrap(), request);
         }
     }
 
     #[test]
-    fn login_and_session_placeholders_have_stable_fail_closed_wire_shapes() {
-        for (operation, name) in [
-            (RequestKind::BeginLogin, "begin_login"),
-            (RequestKind::GetSessionStatus, "get_session_status"),
-        ] {
-            let request = Request {
-                version: PROTOCOL_VERSION,
-                id: 42,
-                operation,
-            };
-            let wire = format!(r#"{{"version":1,"id":42,"operation":"{name}"}}"#);
-            assert_eq!(serde_json::to_string(&request).unwrap(), wire);
-            let parsed = parse_request(wire.as_bytes()).unwrap();
-            assert_eq!(parsed, request);
-            let response = unsupported_response(&parsed);
-            let response_wire = r#"{"version":1,"id":42,"status":"unsupported"}"#;
-            assert_eq!(serde_json::to_string(&response).unwrap(), response_wire);
-            assert_eq!(
-                serde_json::from_str::<Response>(response_wire).unwrap(),
-                response
-            );
-            assert!(
-                serde_json::from_str::<Response>(
-                    r#"{"version":1,"id":42,"status":"unsupported","token":"fixture"}"#
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn login_and_session_parse_errors_fail_closed_without_echoing_payloads() {
-        for name in ["begin_login", "get_session_status"] {
-            let unknown_field = format!(
-                r#"{{"version":1,"id":42,"operation":"{name}","password":"fixture-value"}}"#
-            );
-            let error = parse_request(unknown_field.as_bytes()).unwrap_err();
-            assert_eq!(error, ContractError::InvalidRequest);
-            assert_eq!(error.to_string(), "invalid IPC request");
-            let future_version = format!(r#"{{"version":2,"id":42,"operation":"{name}"}}"#);
-            let error = parse_request(future_version.as_bytes()).unwrap_err();
-            assert_eq!(error, ContractError::UnsupportedVersion);
-            assert_eq!(error.to_string(), "unsupported IPC version");
-        }
-        assert_eq!(parse_request(&[0xff]), Err(ContractError::InvalidRequest));
-        assert_eq!(
-            parse_request(&vec![b'x'; MAX_REQUEST_BYTES + 1]),
-            Err(ContractError::InvalidRequest)
+    fn login_request_debug_redacts_password_and_response_has_no_token_field() {
+        let request = Request::Login {
+            version: PROTOCOL_VERSION,
+            id: 8,
+            username: "owner".to_owned(),
+            password: "super-secret-fixture".to_owned(),
+        };
+        let debug = format!("{request:?}");
+        assert!(debug.contains("login"));
+        assert!(!debug.contains("super-secret-fixture"));
+        let response = Response::ok(
+            8,
+            Some(SessionState::Authenticated {
+                username: "owner".to_owned(),
+                role: "owner".to_owned(),
+                display_name: "Owner".to_owned(),
+                server_url: "https://shop.example".to_owned(),
+            }),
+        );
+        let json = String::from_utf8(response.to_json().unwrap()).unwrap();
+        assert!(!json.contains("token"));
+        assert!(json.contains("authenticated"));
+        assert!(
+            serde_json::from_str::<Response>(
+                r#"{"version":2,"id":8,"status":"ok","token":"nope"}"#
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn rejects_extra_fields_unknown_operations_versions_and_oversized_payloads() {
+    fn rejects_credentials_in_wrong_operation_extra_fields_and_bad_bounds() {
         for input in [
-            r#"{"version":1,"id":1,"operation":"get_capabilities","token":"fixture"}"#,
-            r#"{"version":1,"id":1,"operation":"write_credentials"}"#,
-            r#"{"version":1,"id":1,"operation":"begin_login","password":"fixture"}"#,
-            r#"{"version":1,"id":1,"operation":"get_session_status","access_token":"fixture"}"#,
-            r#"{"version":1,"id":1,"operation":{"get_capabilities":{}}}"#,
+            r#"{"version":2,"id":1,"operation":"get_capabilities","password":"fixture"}"#,
+            r#"{"version":2,"id":1,"operation":"get_session_status","access_token":"fixture"}"#,
+            r#"{"version":2,"id":1,"operation":"write_credentials"}"#,
+            r#"{"version":2,"id":1,"operation":"login","username":"owner"}"#,
+            r#"{"version":2,"id":1,"operation":"login","username":"","password":"fixture"}"#,
+            r#"{"version":2,"id":1,"operation":"verify_otp","code":""}"#,
             "not json",
         ] {
             assert_eq!(
                 parse_request(input.as_bytes()),
-                Err(ContractError::InvalidRequest)
+                Err(ContractError::InvalidRequest),
+                "{input}"
             );
         }
         assert_eq!(
-            parse_request(br#"{"version":2,"id":1,"operation":"get_capabilities"}"#),
+            parse_request(br#"{"version":1,"id":1,"operation":"get_session_status"}"#),
             Err(ContractError::UnsupportedVersion)
         );
         assert_eq!(
@@ -219,23 +398,30 @@ mod tests {
     }
 
     #[test]
-    fn web_dist_mount_and_live_login_round_trip_are_not_claimed_ready() {
+    fn error_vocabulary_is_stable_and_does_not_echo_backend_messages() {
+        for (code, name) in [
+            (ErrorCode::InvalidCredentials, "invalid_credentials"),
+            (ErrorCode::OtpRequired, "otp_required"),
+            (ErrorCode::InvalidOtp, "invalid_otp"),
+            (ErrorCode::RateLimited, "rate_limited"),
+            (ErrorCode::VaultUnavailable, "vault_unavailable"),
+            (ErrorCode::Transport, "transport"),
+            (ErrorCode::Timeout, "timeout"),
+            (ErrorCode::Cancelled, "cancelled"),
+            (ErrorCode::Internal, "internal"),
+        ] {
+            let response = Response::error(9, code);
+            let json = String::from_utf8(response.to_json().unwrap()).unwrap();
+            assert!(json.contains(name));
+            assert!(!json.contains("reqwest"));
+            assert!(!json.contains("token"));
+        }
+    }
+
+    #[test]
+    fn readiness_is_not_flipped_by_provisional_implementation() {
         let readiness = IntegrationReadiness::CURRENT;
         assert!(!readiness.web_dist_mounted);
         assert!(!readiness.live_login_ipc);
-        for operation in [
-            RequestKind::GetCapabilities,
-            RequestKind::GetDisplayPreferences,
-            RequestKind::BeginLogin,
-            RequestKind::GetSessionStatus,
-        ] {
-            let request = Request {
-                version: PROTOCOL_VERSION,
-                id: 1,
-                operation,
-            };
-            let response = unsupported_response(&request);
-            assert_eq!(response.status, ResponseStatus::Unsupported);
-        }
     }
 }

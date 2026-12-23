@@ -1,0 +1,34 @@
+[package]
+name = "atlas-webview-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Local WebView host and typed login/session IPC bridge for Atlas Commerce Desktop."
+
+[dependencies]
+atlas-core.workspace = true
+atlas-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+log.workspace = true
+zeroize = "=1.8.1"
+thiserror.workspace = true
+
+# Wry/tao are compiled only on the two platforms where the native WebView host
+# is currently wired. Linux continues to use the existing WebKitGTK helper and
+# the egui fallback in this slice.
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+tao = "0.38"
+
+[lib]
+name = "atlas_webview_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atlas-commerce-webview-host"
+path = "src/main.rs"
