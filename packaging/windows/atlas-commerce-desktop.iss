@@ -90,6 +90,9 @@ Source: "{#BinaryArm64}"; DestDir: "{tmp}"; DestName: "atlas-probe-arm64.exe"; F
 ; the two same-named files inside the solid LZMA archive.
 Source: "{#BinaryX64}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Check: IsX64; Flags: ignoreversion
 Source: "{#BinaryArm64}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Check: IsARM64; Flags: ignoreversion solidbreak
+; The default Windows entry point is the Wry WebView shell. Its verified
+; local bundle must be beside the executable so atlas:// can mount it.
+Source: "..\..\crates\webview-host\web-dist\*"; DestDir: "{app}\web-dist"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "atlas-commerce-desktop-installer.txt"; DestDir: "{app}"; Flags: ignoreversion

@@ -83,6 +83,85 @@ const SMOKE_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Appended only to the opt-in `--smoke-auth` harness. It exercises the same
+/// `window.atlasDesktop` surface the frontend adapter will use, without
+/// touching the production session vault.
+const SMOKE_AUTH_SCRIPT: &str = r#"
+(() => {
+  const fail = (stage, detail) => {
+    document.title = "ATLAS_WEBVIEW_SMOKE_FAIL|" + stage + "|" + String(detail || "").slice(0, 400);
+  };
+  window.addEventListener("error", (event) => fail("window-error", event.message));
+  window.addEventListener("unhandledrejection", (event) => fail("rejection", event.reason));
+  setTimeout(() => fail("timeout", "authenticated probe did not finish"), 45000);
+  window.addEventListener("load", () => {
+    const deadline = Date.now() + 20000;
+    const config = window.__atlasSmokeAuth;
+    const hasSecret = (text) => text.includes(config.password) || text.includes(config.otp);
+    const run = async () => {
+      while ((document.getElementById("root")?.childElementCount ?? 0) === 0) {
+        if (Date.now() >= deadline) throw new Error("root_not_rendered");
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      if (!config?.username || !config?.password || !config?.otp) throw new Error("missing_smoke_args");
+      const caps = await window.atlasDesktop.getCapabilities();
+      if (!(caps?.capabilities?.login && caps?.capabilities?.verify_otp && caps?.capabilities?.logout && caps?.capabilities?.session_status)) {
+        throw new Error("capabilities_not_wired");
+      }
+      const before = await window.atlasDesktop.getSessionStatus();
+      if (before?.status !== "ok" || before?.session?.state !== "anonymous") throw new Error("initial_session_not_anonymous");
+      const loginPromise = window.atlasDesktop.login(config.username, config.password);
+      await new Promise((resolve) => setTimeout(resolve, 75));
+      const started = Date.now();
+      const [duringCaps, duringStatus] = await Promise.all([
+        window.atlasDesktop.getCapabilities(),
+        window.atlasDesktop.getSessionStatus(),
+      ]);
+      if (Date.now() - started > 2000) throw new Error("concurrent_calls_blocked");
+      if (duringCaps?.status !== "ok" || duringStatus?.status !== "ok" || duringStatus?.session?.state !== "anonymous") {
+        throw new Error("concurrent_status_invalid");
+      }
+      const challenge = await loginPromise;
+      if (challenge?.status !== "error" || challenge?.error !== "otp_required") {
+        throw new Error("login_not_otp_challenge_" + JSON.stringify({ status: challenge?.status, error: challenge?.error }));
+      }
+      const challengeText = JSON.stringify(challenge);
+      if (hasSecret(challengeText) || Object.prototype.hasOwnProperty.call(challenge, "token")) throw new Error("login_response_exposed_secret");
+      const verified = await window.atlasDesktop.verifyOtp(config.otp);
+      if (verified?.status !== "ok" || verified?.session?.state !== "authenticated" || verified?.session?.username !== config.username) {
+        throw new Error("otp_verify_failed_" + JSON.stringify({ status: verified?.status, error: verified?.error, state: verified?.session?.state }));
+      }
+      if (hasSecret(JSON.stringify(verified)) || Object.prototype.hasOwnProperty.call(verified, "token")) throw new Error("verify_response_exposed_secret");
+      const during = await window.atlasDesktop.getSessionStatus();
+      if (during?.status !== "ok" || during?.session?.state !== "authenticated" || Object.prototype.hasOwnProperty.call(during, "token")) {
+        throw new Error("session_status_not_authenticated");
+      }
+      const logout = await window.atlasDesktop.logout();
+      if (logout?.status !== "ok" || logout?.session?.state !== "anonymous") throw new Error("logout_failed");
+      const after = await window.atlasDesktop.getSessionStatus();
+      if (after?.status !== "ok" || after?.session?.state !== "anonymous") throw new Error("session_not_cleared");
+      const storage = JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)]);
+      if (hasSecret(storage)) throw new Error("secret_in_web_storage");
+      document.title = "ATLAS_WEBVIEW_SMOKE_OK";
+    };
+    setTimeout(() => run().catch((error) => fail("auth", error?.message || error)), 250);
+  });
+})();
+"#;
+
+/// Build the runtime-only credentials for the opt-in authenticated smoke
+/// probe. Values stay in the WebView initialization script and are never
+/// logged by the host.
+#[must_use]
+pub fn smoke_auth_script(username: &str, password: &str, otp: &str) -> String {
+    let config = serde_json::json!({
+        "username": username,
+        "password": password,
+        "otp": otp,
+    });
+    format!("window.__atlasSmokeAuth = {config};\n{SMOKE_AUTH_SCRIPT}")
+}
+
 fn response(
     status: StatusCode,
     content_type: &'static str,
@@ -189,8 +268,25 @@ pub fn run(
     fingerprint: &str,
     smoke_test: bool,
 ) -> Result<(), String> {
-    let bundle = Arc::new(WebBundle::open(dist).map_err(|error| error.to_string())?);
     let bridge = Arc::new(DesktopBridge::new(server_url, fingerprint).map_err(str::to_owned)?);
+    run_with_bridge(dist, server_url, bridge, smoke_test, None)
+}
+
+/// Run the shell with a caller-provided bridge and optional extra smoke
+/// script. Production callers use [`run`] (OS vault); the authenticated smoke
+/// test supplies an in-memory vault and a script that exercises the bridge.
+///
+/// # Errors
+/// The bundle cannot be opened, the WebView cannot be created, or a smoke
+/// probe reports failure.
+pub fn run_with_bridge(
+    dist: &Path,
+    server_url: &str,
+    bridge: Arc<DesktopBridge>,
+    smoke_test: bool,
+    extra_smoke_script: Option<&str>,
+) -> Result<(), String> {
+    let bundle = Arc::new(WebBundle::open(dist).map_err(|error| error.to_string())?);
     let ipc = IpcDispatcher::spawn(bridge, IPC_REQUEST_TIMEOUT);
     let mut event_loop: EventLoop<()> = EventLoop::new();
     let loop_proxy = event_loop.create_proxy();
@@ -202,10 +298,10 @@ pub fn run(
 
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
-    let script = if smoke_test {
-        format!("{BRIDGE_INIT_SCRIPT}\n{SMOKE_SCRIPT}")
-    } else {
-        BRIDGE_INIT_SCRIPT.to_owned()
+    let script = match (smoke_test, extra_smoke_script) {
+        (_, Some(extra)) => format!("{BRIDGE_INIT_SCRIPT}\n{extra}"),
+        (true, None) => format!("{BRIDGE_INIT_SCRIPT}\n{SMOKE_SCRIPT}"),
+        (false, None) => BRIDGE_INIT_SCRIPT.to_owned(),
     };
     let smoke_ok = Arc::new(AtomicBool::new(false));
     let smoke_failed = Arc::new(AtomicBool::new(false));
@@ -333,6 +429,10 @@ mod tests {
         assert!(BRIDGE_INIT_SCRIPT.contains("verifyOtp"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("token"));
         assert!(BRIDGE_INIT_SCRIPT.contains("/__atlas/ipc"));
+        assert!(!BRIDGE_INIT_SCRIPT.contains("localStorage"));
+        assert!(!BRIDGE_INIT_SCRIPT.contains("sessionStorage"));
+        assert!(!BRIDGE_INIT_SCRIPT.contains("indexedDB"));
+        assert!(!BRIDGE_INIT_SCRIPT.contains("console."));
     }
 
     #[test]

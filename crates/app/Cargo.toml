@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 atlas-core.workspace = true
 atlas-ui.workspace = true
+atlas-webview-host.workspace = true
 
 log.workspace = true
 clap.workspace = true

@@ -1,0 +1,4 @@
+# The verified Vite bundle is an immutable copied artifact: keep its exact
+# bytes (including LF line endings and upstream vendor whitespace) so static
+# hashing and packaged resources remain reproducible.
+crates/webview-host/web-dist/** -text -whitespace

@@ -275,6 +275,11 @@ jobs:
           $stage = "$env:RUNNER_TEMP\packaging-windows-binaries"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item $hostBinary, $desktopBinary $stage
+          if (-not (Test-Path "crates\webview-host\web-dist\index.html")) {
+            Write-Error "pinned web-dist bundle is missing"
+            exit 1
+          }
+          Copy-Item -Recurse "crates\webview-host\web-dist" "$stage\web-dist"
       - name: Universal Inno Setup script compiles
         id: inno
         shell: pwsh
@@ -334,6 +339,7 @@ jobs:
           New-Item -ItemType Directory -Force $payload | Out-Null
           Copy-Item "target\release\atlas-commerce-desktop.exe", "README.md", "LICENSE", `
             "packaging\windows\atlas-commerce-desktop-installer.txt" $payload
+          Copy-Item -Recurse "crates\webview-host\web-dist" "$payload\web-dist"
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' |
             Select-Object -First 1).Matches.Groups[1].Value
           python packaging\windows\build-msi.py $payload `

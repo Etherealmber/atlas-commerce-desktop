@@ -218,6 +218,12 @@ jobs:
       - name: Local storage tests
         shell: bash
         run: cargo test -p atlas-core local_store 2>&1 | tee "$LOG_DIR/local-store.log"
+      - name: Live WebView auth bridge smoke
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          ATLAS_WEBVIEW_AUTH_SMOKE: '1'
+        run: cargo test -p atlas-webview-host --test auth_smoke -- --nocapture 2>&1 | tee "$LOG_DIR/webview-auth-smoke.log"
       - name: Documentation tests
         shell: bash
         run: |
@@ -263,6 +269,16 @@ jobs:
           catch {
             $detail = $_.Exception.Message -replace '[\r\n]', ' '
             Write-Host "::error title=Windows smoke test::$detail"
+            throw
+          }
+      - name: Windows default WebView launch smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try { ./scripts/windows-webview-launch-smoke.ps1 }
+          catch {
+            $detail = $_.Exception.Message -replace '[\r\n]', ' '
+            Write-Host "::error title=Windows WebView smoke test::$detail"
             throw
           }
       - name: Upload Windows smoke-tested executable

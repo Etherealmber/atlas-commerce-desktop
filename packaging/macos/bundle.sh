@@ -22,6 +22,15 @@ executable=atlas-commerce-desktop
 identifier=com.etherealmber.AtlasCommerceDesktop
 cp "$binary" "$app/Contents/MacOS/$executable"
 chmod 755 "$app/Contents/MacOS/$executable"
+# The default macOS entry point is the Wry WebView shell. Its local bundle is
+# resolved beside the executable (Contents/MacOS/web-dist) before signing.
+web_dist="${ATLAS_WEB_DIST_SOURCE:-$here/../../crates/webview-host/web-dist}"
+if [ ! -f "$web_dist/index.html" ]; then
+    echo "missing pinned web-dist index.html at $web_dist" >&2
+    exit 1
+fi
+mkdir -p "$app/Contents/MacOS/web-dist"
+cp -R "$web_dist/." "$app/Contents/MacOS/web-dist/"
 # The build number has to be numbers: a release candidate's -rc1 comes off.
 build="${version%%-*}"
 sed -e "s/__VERSION__/$version/g" -e "s/__BUILD__/$build/g" \
