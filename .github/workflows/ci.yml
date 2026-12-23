@@ -47,12 +47,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: quality
-      - name: Formatting
+      - name: Check workspace
         run: |
           mkdir -p "$LOG_DIR"
-          cargo fmt --all --check 2>&1 | tee "$LOG_DIR/fmt.log"
+          cargo check --workspace --all-targets 2>&1 | tee "$LOG_DIR/check.log"
+      - name: Formatting
+        run: cargo fmt --all -- --check 2>&1 | tee "$LOG_DIR/fmt.log"
       - name: Clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings 2>&1 | tee "$LOG_DIR/clippy-default.log"
+        run: cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee "$LOG_DIR/clippy-default.log"
       - name: Clippy (all features)
         run: cargo clippy --all-targets --all-features -- -D warnings 2>&1 | tee "$LOG_DIR/clippy-all-features.log"
       - name: Rustdoc
@@ -117,6 +119,7 @@ jobs:
           failed=0
           # fmt.log only contains rustfmt diffs: ship the whole file.
           emit_chunks fmt "$LOG_DIR/fmt.log" "" || failed=1
+          emit_chunks check "$LOG_DIR/check.log" '^(error|warning)(\[[[:alnum:]]+\])?:' || failed=1
           emit_chunks clippy-defaut "$LOG_DIR/clippy-default.log" '^(error|warning)(\[[[:alnum:]]+\])?:' || failed=1
           emit_chunks clippy-toutes-features "$LOG_DIR/clippy-all-features.log" '^(error|warning)(\[[[:alnum:]]+\])?:' || failed=1
           emit_chunks rustdoc "$LOG_DIR/doc.log" '^(error|warning)(\[[[:alnum:]]+\])?:' || failed=1
@@ -137,7 +140,7 @@ jobs:
         run: |
           strip() { sed 's/\x1b\[[0-9;]*m//g' "$1" 2>/dev/null || true; }
           {
-            for pair in "fmt $LOG_DIR/fmt.log" "clippy-defaut $LOG_DIR/clippy-default.log" "clippy-toutes-features $LOG_DIR/clippy-all-features.log" "rustdoc $LOG_DIR/doc.log"; do
+            for pair in "fmt $LOG_DIR/fmt.log" "check $LOG_DIR/check.log" "clippy-defaut $LOG_DIR/clippy-default.log" "clippy-toutes-features $LOG_DIR/clippy-all-features.log" "rustdoc $LOG_DIR/doc.log"; do
               set -- $pair
               echo "## $1"
               echo '```text'
@@ -171,6 +174,7 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
+    needs: quality
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -198,7 +202,7 @@ jobs:
         run: |
           mkdir -p "$LOG_DIR"
           set +e
-          cargo test --workspace --no-fail-fast 2>&1 | tee "$LOG_DIR/test.log"
+          cargo test --workspace 2>&1 | tee "$LOG_DIR/test.log"
           status=${PIPESTATUS[0]}
           if [ "$status" != 0 ]; then
             # Strip ANSI colours before matching or the error lines no longer
@@ -211,6 +215,9 @@ jobs:
             done
             exit "$status"
           fi
+      - name: Local storage tests
+        shell: bash
+        run: cargo test -p atlas-core local_store 2>&1 | tee "$LOG_DIR/local-store.log"
       - name: Documentation tests
         shell: bash
         run: |
@@ -322,7 +329,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Generate the lockfile the scanner reads
-        run: cargo generate-lockfile
+        run: |
+          cargo generate-lockfile
+          mkdir -p "$LOG_DIR"
+          cp Cargo.lock "$LOG_DIR/Cargo.lock"
+          awk '/^name = "getrandom"$/ {print; getline; print}' Cargo.lock | tee "$LOG_DIR/getrandom-versions.log"
       # Same pinned image google/osv-scanner-action wraps, invoked directly so
       # the full scanner output can be captured as an artifact. One explicit
       # input: the generated Cargo.lock (a full-tree scan would also see the
@@ -369,7 +380,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           head_sha="${{ github.event.pull_request.head.sha || github.sha }}"
-          sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/osv.log" | head -c 60000 > /tmp/osv-diagnostics.txt
+          # Results are at the end after image-pull progress. Keep the final
+          # 60 KB in the check-run API, which remains readable when artifact
+          # downloads are unavailable; retain the full log as an artifact.
+          if [ -f "$LOG_DIR/osv.log" ]; then
+            { cat "$LOG_DIR/getrandom-versions.log"; sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/osv.log" | tail -c 55000; } > /tmp/osv-diagnostics.txt
+          else
+            echo 'OSV log was not produced; inspect the scan setup step.' > /tmp/osv-diagnostics.txt
+          fi
           gh api -X POST "repos/${{ github.repository }}/check-runs" \
             -f name="vulnerability diagnostics" -f head_sha="$head_sha" \
             -f status=completed -f conclusion=neutral \

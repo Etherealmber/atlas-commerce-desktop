@@ -173,7 +173,7 @@ fn tab_bar(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
                     // Tabs are chrome: icon + one-line label, never a wrapped
                     // block when the window gets narrow.
                     widgets::no_wrap_scope(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
+                        ui.horizontal(|ui| {
                             icon(
                                 ui,
                                 which,
@@ -210,7 +210,7 @@ fn categories_tab(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         if primary_button(ui, t!(app.locale, "New category"), palette, true) {
             app.category_editor = Some(CategoryEditor::new());
         }
-        if secondary_button(ui, t!(app.locale, "Refresh"), palette) {
+        if crate::buttons::refresh_button(ui, t!(app.locale, "Refresh"), palette) {
             app.load_categories();
         }
     });
@@ -262,7 +262,7 @@ fn units_tab(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         if primary_button(ui, t!(app.locale, "New unit"), palette, true) {
             app.unit_editor = Some(UnitEditor::new());
         }
-        if secondary_button(ui, t!(app.locale, "Refresh"), palette) {
+        if crate::buttons::refresh_button(ui, t!(app.locale, "Refresh"), palette) {
             app.load_units();
         }
     });
@@ -348,7 +348,7 @@ fn category_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(480.0, 380.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("category-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("category-scrim")) {
         app.category_editor = None;
         return;
     }
@@ -425,7 +425,7 @@ fn unit_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
         screen.center(),
         vec2(480.0, 360.0_f32.min((screen.height() - 32.0).max(1.0))),
     );
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("unit-scrim")) {
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("unit-scrim")) {
         app.unit_editor = None;
         return;
     }

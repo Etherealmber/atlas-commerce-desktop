@@ -215,7 +215,7 @@ fn draw_quick_dialog(app: &mut AtlasApp, ui: &mut egui::Ui, palette: &Palette) {
     let width = 480.0_f32.min((screen.width() - 24.0).max(1.0));
     let height = 480.0_f32.min((screen.height() - 24.0).max(1.0));
     let rect = egui::Rect::from_center_size(screen.center(), vec2(width, height));
-    if widgets::scrim_clicked(ui, screen, rect, egui::Id::new("scan-quick-scrim"))
+    if widgets::scrim_clicked(ui, screen, rect, egui::Id::unique("scan-quick-scrim"))
         && app.scan.create_job.is_none()
     {
         app.scan.quick = None;
