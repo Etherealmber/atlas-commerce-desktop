@@ -35,16 +35,20 @@ rendered in a Rust WebView shell, not a native rewrite of web buttons, settings,
 tokens or menus. Rust provides the backend and typed IPC, vault, storage, sync
 and OS integration. Local packaged assets, a restricted origin and CSP, and a
 validated IPC boundary are prerequisites. This slice adds a bounded local
-bundle resolver (`atlas_core::web_dist`) and an opt-in Wry host on Windows and
-macOS that serves the pinned bundle over one custom scheme. The web submodule
-is synced to the merged web-core PR #361 merge commit
-`44b34fbcc422d42fe2907a0736623f29aa05f560`, but the host is not wired into the
-default packaged application. Linux remains an explicit compile-time gate:
-Wry's GTK/WebKit2GTK 4.1 backend is not installed across the current CI and
-CodeQL Linux setup, so the Linux host binary prints that fact and exits rather
-than falling back. Using the same bundle is the intended way to preserve UI
-behavior, not evidence of 100% parity until packaged platform behavior and
-interactions are measured. The existing egui application remains the fallback.
+bundle resolver (`atlas_core::web_dist`) and promotes the Wry host to the
+default packaged entry point on Windows and macOS when an HTTPS server is
+configured. The `atlas-commerce-desktop` binary now delegates to the Wry shell
+there; `--egui`, deep-link handoff, start-hidden, missing HTTPS server, missing
+bundle or a WebView start failure all report an explicit reason and use the
+egui/fastframe fallback instead. Linux stays egui at compile time: Wry's
+GTK/WebKit2GTK 4.1 backend is not installed across the current CI and CodeQL
+Linux setup, so the Linux host binary prints that fact and exits rather than
+faking a WebView. The web submodule and the committed
+`crates/webview-host/web-dist` resources are the verified bundle for merged
+web-core PR #361 at `44b34fbcc422d42fe2907a0736623f29aa05f560`.
+Using the same bundle is the intended way to preserve UI behavior, not
+evidence of 100% parity until packaged platform behavior and interactions are
+measured. The existing egui application remains the fallback.
 
 `desktop_ipc_contract` protocol v2 defines typed capability, login, OTP,
 session-status and logout requests plus a bounded response projection with an
@@ -63,15 +67,37 @@ fixture additionally exercises snapshot-key storage through the real Secret
 Service. The Wry host serves local assets with a per-index CSP whose
 `script-src` uses exact SHA-256 hashes of inline bootstrap scripts and no
 `'unsafe-inline'`; `style-src` still permits inline style attributes. It
-injects a typed `window.atlasDesktop` fetch bridge, but it is an opt-in
-Windows/macOS binary, not the default shell, and the pinned frontend does not
-call that bridge yet. The packaging workflow now builds, smoke-checks `--help`
-and uploads the host binary alongside the desktop binary as CI artifacts; it
-is not embedded in the Windows/Linux installers. No real WebView login round
-trip, per-engine CSP enforcement, or packaged release behavior has been
-exercised end to end.
-`IntegrationReadiness::CURRENT` keeps both `web_dist_mounted` and
-`live_login_ipc` false until that happens.
+injects a typed `window.atlasDesktop` fetch bridge. The pinned frontend itself
+still does not call that bridge: its Login page uses `fetch('/api/auth/login')`
+and `src/pages/Login.tsx`'s `afterToken()` persists `stock_auth_token`, then API
+helpers send that bearer token. A desktop-safe frontend adapter therefore needs
+two coordinated changes in `atlas-commerce`: Login/OTP should use
+`window.atlasDesktop.login/verifyOtp` and render the token-free
+`SessionState`, without `afterToken`/localStorage; and authenticated API calls
+must go through a Rust-managed token proxy (or equivalent session abstraction)
+because the bridge intentionally never exposes the raw token. Those changes are
+not in the pinned submodule. The host does expose and test the contract through
+an injected smoke probe, so this is not a production-frontend login claim.
+`IntegrationReadiness::CURRENT` sets `web_dist_mounted` true only for
+Windows/macOS builds, where the default packaged launch of the bundled shell is
+covered by a real-window CI smoke; it stays false on the Linux compile-time
+gate. `live_login_ipc` remains false until the pinned frontend calls the bridge
+and both sides run together.
+
+The host's `--smoke-auth` integration test mounts the real pinned bundle in a
+window, injects a test-only script that calls `window.atlasDesktop`, and uses
+a mock HTTP server plus an in-memory `SessionVault`. It asserts a delayed
+login challenge does not block concurrent capabilities/session-status calls,
+OTP verification returns a token-free authenticated projection and saves the
+session, logout clears the vault and anonymous status, and password/OTP values
+are absent from responses, smoke stdout/stderr and browser localStorage/
+sessionStorage. This is run on the Windows CI runner and locally; it verifies
+the host bridge, not the production frontend's own login code. The bridge unit
+test covers the same OTP/session/logout path without a window. The verified
+bundle is committed at `crates/webview-host/web-dist` and the Windows Inno/MSI
+installers and macOS app bundle copy it beside the executable; the default
+entry uses it. Packaging still uploads the host binary separately and keeps the
+Linux artifact on the egui path.
 
 ## Storage threat model and encryption boundary
 

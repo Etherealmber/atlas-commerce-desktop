@@ -49,6 +49,13 @@ struct Cli {
     /// Log more detail.
     #[arg(short, long)]
     verbose: bool,
+
+    /// Force the egui/fastframe shell on Windows or macOS. The packaged
+    /// default on those platforms is the local Wry WebView host; Linux always
+    /// uses the egui fallback because its WebView host is compile-time gated.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[arg(long)]
+    egui: bool,
 }
 
 fn main() -> eframe::Result<()> {
@@ -193,6 +200,66 @@ fn main() -> eframe::Result<()> {
         log::info!("existing installation locked to its saved server");
     }
     let identity = DeviceIdentity::load_or_create(&paths.device_file());
+
+    // The packaged Windows/macOS entry point is the local Wry WebView shell.
+    // It needs a configured HTTPS server and the bundled verified web-dist
+    // produced from the pinned web submodule. If any prerequisite is absent,
+    // report the explicit reason and continue into the egui fallback rather
+    // than pretending that a WebView was mounted.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if !cli.egui {
+        let mut fallback_reason: Option<String> = None;
+        if cli.link.is_some() {
+            fallback_reason =
+                Some("deep-link handoff is not wired into the WebView shell yet".into());
+        } else if cli.start_hidden {
+            fallback_reason =
+                Some("hidden tray launch is not wired into the WebView shell yet".into());
+        } else if let Some(server) = servers
+            .selected_url()
+            .filter(|url| url.starts_with("https://"))
+        {
+            match atlas_webview_host::bundled_web_dist_dir() {
+                Ok(dist) => {
+                    log::info!("Startup: launching the default Wry WebView shell");
+                    match atlas_webview_host::native::run(
+                        &dist,
+                        server,
+                        identity.fingerprint(),
+                        false,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            log::error!(
+                                "Wry WebView shell unavailable; continuing with egui fallback: {error}"
+                            );
+                            eprintln!(
+                                "Wry WebView shell unavailable; continuing with egui fallback: {error}"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::error!(
+                        "bundled web-dist unavailable; continuing with egui fallback: {error}"
+                    );
+                    eprintln!(
+                        "bundled web-dist unavailable; continuing with egui fallback: {error}"
+                    );
+                }
+            }
+        } else {
+            fallback_reason =
+                Some("no configured HTTPS server is available for the WebView bridge".into());
+        }
+        if let Some(reason) = fallback_reason {
+            log::warn!("using egui fallback for this launch: {reason}");
+            eprintln!("using egui fallback for this launch: {reason}");
+        }
+    } else {
+        log::info!("--egui requested; using the egui/fastframe shell");
+    }
+
     let accounts = AccountStore::load(&paths.accounts_file());
     let restore_mode = servers
         .selected_url()

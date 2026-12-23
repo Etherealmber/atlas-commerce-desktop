@@ -29,6 +29,7 @@ homepage = "https://github.com/Etherealmber/atlas-commerce-desktop"
 atlas-core = { path = "crates/core", version = "0.3.2" }
 atlas-api = { path = "crates/api", version = "0.3.2" }
 atlas-ui = { path = "crates/ui", version = "0.3.2" }
+atlas-webview-host = { path = "crates/webview-host", version = "0.3.2" }
 
 # Serialisation (the worker speaks snake_case JSON)
 serde = { version = "1", features = ["derive"] }

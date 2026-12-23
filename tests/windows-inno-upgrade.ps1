@@ -42,6 +42,7 @@ try {
         }
         if ($process.ExitCode -ne 0) { throw "Setup failed: $($process.ExitCode)" }
         if (-not (Test-Path (Join-Path $install 'atlas-commerce-desktop.exe'))) { throw 'Installed executable missing' }
+        if (-not (Test-Path (Join-Path $install 'web-dist\index.html'))) { throw 'Installed web-dist bundle missing' }
         $choiceFile = Join-Path $install 'server.json'
         if (-not (Test-Path $choiceFile)) { throw 'Installer did not provision a server' }
         $choice = Get-Content -Raw $choiceFile | ConvertFrom-Json

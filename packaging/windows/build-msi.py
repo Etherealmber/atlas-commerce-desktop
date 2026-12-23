@@ -3,9 +3,10 @@
 
     python packaging/windows/build-msi.py PAYLOAD PACKAGE VERSION ARCH
 
-PAYLOAD is a folder holding atlas-commerce-desktop.exe, README.md, LICENSE
-and atlas-commerce-desktop-installer.txt; PACKAGE is the .msi to write;
-VERSION is the release (0.1.0, or 0.1.0-rc1); ARCH is amd64 or arm64.
+PAYLOAD is a folder holding atlas-commerce-desktop.exe, README.md, LICENSE,
+atlas-commerce-desktop-installer.txt and web-dist/ (the pinned Wry bundle);
+PACKAGE is the .msi to write; VERSION is the release (0.1.0, or 0.1.0-rc1);
+ARCH is amd64 or arm64.
 native-packages runs it this way for the windows-* targets in
 native-packages.yaml.
 
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from xml.sax.saxutils import escape as xml_escape
 
 WIX = "5.0.2"
 # native-packages architecture: WiX -arch value and PE machine type.
@@ -33,6 +35,7 @@ PAYLOAD = (
     "LICENSE",
     "atlas-commerce-desktop-installer.txt",
 )
+WEB_DIST = "web-dist"
 # Fixed product identity: never regenerate, or Windows would treat every
 # build as a different product instead of an upgrade.
 UPGRADE_CODE = "07D6D2FA-2A3F-42BE-8938-B2AFC2A17C7B"
@@ -84,6 +87,64 @@ def run(command, cwd=None):
         raise SystemExit(f"{Path(command[0]).name} failed with exit code {result.returncode}")
 
 
+def web_dist_entries(payload: Path) -> list[Path]:
+    """Files below web-dist, with stable relative paths for MSI identities."""
+    root = payload / WEB_DIST
+    if not root.is_dir():
+        return []
+    return sorted(path for path in root.rglob("*") if path.is_file())
+
+
+def web_dist_xml(payload: Path) -> tuple[str, str, list[str]]:
+    """Build the nested Directory tree and one Component per bundled asset."""
+    files = web_dist_entries(payload)
+    if not files:
+        return "", "", []
+    root = payload / WEB_DIST
+    relative_files = [path.relative_to(root) for path in files]
+    directories = sorted(
+        {Path(".")}
+        | {
+            parent
+            for relative in relative_files
+            for parent in [relative.parent, *relative.parents]
+            if parent != Path(".")
+        }
+    )
+    directory_ids = {Path("."): "WebDistFolder"}
+    for index, directory in enumerate(directories):
+        if directory != Path("."):
+            directory_ids[directory] = f"WebDir{index}"
+
+    def render_children(parent: Path, indent: str) -> str:
+        rows = []
+        for child in sorted(d for d in directories if d != Path(".") and d.parent == parent):
+            rows.append(f'{indent}<Directory Id="{directory_ids[child]}" Name="{xml_escape(child.name)}">')
+            nested = render_children(child, indent + "  ")
+            if nested:
+                rows.append(nested)
+            rows.append(f"{indent}</Directory>")
+        return "\n".join(rows)
+
+    children = render_children(Path("."), "          ")
+    tree = (
+        '        <Directory Id="WebDistFolder" Name="web-dist">\n'
+        f"{children}\n"
+        "        </Directory>"
+        if children
+        else ""
+    )
+    components = []
+    for index, relative in enumerate(relative_files):
+        source = root / relative
+        component_id = f"WebFile{index}"
+        components.append(f"""
+        <Component Id="{component_id}" Guid="{stable_guid(f'web-dist:{relative.as_posix()}')}" Directory="{directory_ids[relative.parent]}">
+          <File Id="{component_id}" Name="{xml_escape(relative.name)}" Source="{xml_escape(str(source), {'"': '&quot;'})}" KeyPath="yes" />
+        </Component>""")
+    return tree, "".join(components), components
+
+
 def wxs(payload: Path, version: str) -> str:
     """The WiX v5 source: per-user files, a Start menu shortcut and the
     atlascommerce:// URL protocol, all under HKCU."""
@@ -96,6 +157,13 @@ def wxs(payload: Path, version: str) -> str:
         <Component Id="File{len(files)}" Guid="{stable_guid(name)}">
           <File Id="File{len(files)}" Name="{name}" Source="{payload / name}" KeyPath="yes" />
         </Component>""")
+    web_tree, web_components, _ = web_dist_xml(payload)
+    web_group = (
+        f'\n    <ComponentGroup Id="WebFiles">{web_components}\n    </ComponentGroup>'
+        if web_components
+        else ""
+    )
+    web_ref = '\n      <ComponentGroupRef Id="WebFiles" />' if web_components else ""
 
     # WiX v5 layout: the Directory tree only nests Directory elements,
     # while ComponentGroup entries are Package-level siblings bound to a
@@ -119,7 +187,9 @@ def wxs(payload: Path, version: str) -> str:
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="INSTALLFOLDER" Name="Atlas Commerce Desktop" />
+      <Directory Id="INSTALLFOLDER" Name="Atlas Commerce Desktop">
+{web_tree}
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ProgramMenuDir" Name="Atlas Commerce Desktop" />
@@ -127,6 +197,7 @@ def wxs(payload: Path, version: str) -> str:
 
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">{''.join(files)}
     </ComponentGroup>
+{web_group}
 
     <ComponentGroup Id="Shortcuts" Directory="ProgramMenuDir">
       <Component Id="StartMenuShortcut" Guid="{stable_guid('start-menu')}">
@@ -165,6 +236,7 @@ def wxs(payload: Path, version: str) -> str:
 
     <Feature Id="Main" Title="Atlas Commerce" Level="1">
       <ComponentGroupRef Id="AppFiles" />
+      {web_ref.strip()}
       <ComponentGroupRef Id="Shortcuts" />
       <ComponentGroupRef Id="Protocol" />
     </Feature>
@@ -181,6 +253,8 @@ def build(payload: Path, package: Path, version: str, arch: str) -> None:
     for name in PAYLOAD:
         if not (payload / name).is_file():
             raise SystemExit(f"{payload} has no {name}")
+    if not (payload / WEB_DIST / "index.html").is_file():
+        raise SystemExit(f"{payload} has no {WEB_DIST}/index.html")
     executable = payload / "atlas-commerce-desktop.exe"
     if pe_machine(executable) != machine:
         raise SystemExit(f"{executable} is not built for {arch}")

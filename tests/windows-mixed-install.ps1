@@ -31,11 +31,13 @@ try {
     $p = Start-Process msiexec.exe -ArgumentList $args -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "MSI install failed: $($p.ExitCode)" }
     $msiInstalled = $true
-    if (-not (Test-Path (Join-Path $msiDir 'atlas-commerce-desktop.exe'))) { throw 'MSI binary missing' }
+if (-not (Test-Path (Join-Path $msiDir 'atlas-commerce-desktop.exe'))) { throw 'MSI binary missing' }
+if (-not (Test-Path (Join-Path $msiDir 'web-dist\index.html'))) { throw 'MSI web-dist bundle missing' }
     $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/SERVERURL=$($fixture.Url)", "/DIR=`"$innoDir`"")
     $p = Start-Process -FilePath $InnoSetup -ArgumentList $args -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "Inno install failed: $($p.ExitCode)" }
-    if (-not (Test-Path $key) -or -not (Test-Path (Join-Path $innoDir 'atlas-commerce-desktop.exe'))) { throw 'Inno install missing' }
+if (-not (Test-Path $key) -or -not (Test-Path (Join-Path $innoDir 'atlas-commerce-desktop.exe'))) { throw 'Inno install missing' }
+if (-not (Test-Path (Join-Path $innoDir 'web-dist\index.html'))) { throw 'Inno web-dist bundle missing' }
     if (-not (Test-Path (Join-Path $msiDir 'atlas-commerce-desktop.exe'))) { throw 'MSI copy disappeared' }
     $p = Start-Process msiexec.exe -ArgumentList @('/x', "`"$Msi`"", '/qn', '/norestart') -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "MSI uninstall failed: $($p.ExitCode)" }

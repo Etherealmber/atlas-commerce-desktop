@@ -1,6 +1,7 @@
 """Keep user-facing names separate from stable installation identities."""
 import importlib.util
 import struct
+import tempfile
 import zlib
 from pathlib import Path
 import unittest
@@ -34,6 +35,31 @@ class PackagingIdentityTests(unittest.TestCase):
         self.assertIn('UpgradeCode="07D6D2FA-2A3F-42BE-8938-B2AFC2A17C7B"', source)
         self.assertIn('<Directory Id="INSTALLFOLDER" Name="Atlas Commerce Desktop"', source)
         self.assertIn('Name="Atlas Commerce"', source)
+
+    def test_msi_ships_nested_webview_bundle(self):
+        spec = importlib.util.spec_from_file_location("atlas_msi", ROOT / "packaging/windows/build-msi.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory:
+            payload = Path(directory)
+            (payload / "web-dist" / "assets" / "chunks").mkdir(parents=True)
+            (payload / "web-dist" / "index.html").write_text("index", encoding="utf-8")
+            (payload / "web-dist" / "assets" / "chunks" / "app.js").write_text("app", encoding="utf-8")
+            source = module.wxs(payload, "0.1.8")
+        self.assertIn('<ComponentGroup Id="WebFiles">', source)
+        self.assertIn('<Directory Id="WebDistFolder" Name="web-dist">', source)
+        self.assertIn('Name="chunks"', source)
+        self.assertIn('Name="app.js"', source)
+        self.assertIn('Name="index.html"', source)
+        self.assertIn('<ComponentGroupRef Id="WebFiles" />', source)
+
+    def test_default_webview_bundle_is_in_windows_and_macos_installers(self):
+        inno = (ROOT / "packaging/windows/atlas-commerce-desktop.iss").read_text()
+        macos = (ROOT / "packaging/macos/bundle.sh").read_text()
+        self.assertIn(r'crates\webview-host\web-dist\*', inno)
+        self.assertIn('DestDir: "{app}\\web-dist"', inno)
+        self.assertIn("crates/webview-host/web-dist", macos)
+        self.assertIn("Contents/MacOS/web-dist", macos)
 
     def test_readme_wordmarks_have_transparent_background(self):
         for theme in ("light", "dark"):

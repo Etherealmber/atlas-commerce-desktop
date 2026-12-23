@@ -288,6 +288,9 @@ jobs:
               cp "target/${{ matrix.target }}/release/atlas-commerce-webview" "dist/$name/"
             fi
           fi
+          if [ "$RUNNER_OS" = "Windows" ] || [ "$RUNNER_OS" = "macOS" ]; then
+            cp -R crates/webview-host/web-dist "dist/$name/web-dist"
+          fi
           cp README.md LICENSE "dist/$name/"
           cp packaging/atlas-commerce-desktop-portable.txt "dist/$name/"
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -342,6 +345,7 @@ jobs:
           New-Item -ItemType Directory -Force $payload | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\atlas-commerce-desktop.exe", `
             "README.md", "LICENSE", "packaging\windows\atlas-commerce-desktop-installer.txt" $payload
+          Copy-Item -Recurse "crates\webview-host\web-dist" "$payload\web-dist"
           $msi = "dist\atlas-commerce-desktop-$env:RELEASE_TAG-${{ matrix.target }}.msi"
           python packaging\windows\build-msi.py $payload $msi $env:RELEASE_VERSION $arch 2>&1 |
             Tee-Object msi.log

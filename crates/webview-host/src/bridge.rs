@@ -456,6 +456,85 @@ mod tests {
         r#"{"success":true,"needs_otp":false,"token":"fictional-session-token","username":"owner","role":"owner","display_name":"Owner"}"#.to_owned()
     }
 
+    fn read_http_request(socket: &mut std::net::TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0_usize;
+        loop {
+            let count = socket.read(&mut chunk).unwrap();
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if header_end.is_none()
+                && let Some(position) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+            {
+                header_end = Some(position + 4);
+                let headers = String::from_utf8_lossy(&bytes[..position]).to_ascii_lowercase();
+                for line in headers.lines() {
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if header_end.is_some_and(|end| bytes.len() >= end + content_length) {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn serve_otp_flow(
+        username: String,
+        password: String,
+        otp: String,
+        token: String,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let job = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for step in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = read_http_request(&mut socket);
+                let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+                let normalized = headers.to_ascii_lowercase();
+                let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+                let response = if step == 0 {
+                    if !normalized.starts_with("post /api/auth/login ") {
+                        panic!("expected login endpoint");
+                    }
+                    if payload["username"] != username || payload["password"] != password {
+                        panic!("login mock received unexpected credentials");
+                    }
+                    r#"{"success":false,"needs_otp":true}"#.to_owned()
+                } else {
+                    if !normalized.starts_with("post /api/auth/verify-otp ") {
+                        panic!("expected OTP verification endpoint");
+                    }
+                    if payload["username"] != username
+                        || payload["password"] != password
+                        || payload["otp"] != otp
+                    {
+                        panic!("OTP mock received unexpected credentials");
+                    }
+                    format!(
+                        r#"{{"success":true,"needs_otp":false,"token":"{token}","username":"{username}","role":"owner","display_name":"Owner"}}"#
+                    )
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                socket.write_all(reply.as_bytes()).unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        (format!("http://{address}"), job)
+    }
+
     #[test]
     fn slow_login_does_not_block_capabilities_or_session_status() {
         let (url, arrived, release, server) = serve_blocked_login(login_body());
@@ -717,5 +796,121 @@ mod tests {
             })
             .await;
         assert_eq!(no_pending.error, Some(ErrorCode::InvalidOtp));
+    }
+
+    #[tokio::test]
+    async fn otp_round_trip_stores_only_the_vault_session_and_logout_clears_it() {
+        let username = format!("otp-owner-{}", std::process::id());
+        let password = format!("runtime-otp-password-{}", std::process::id());
+        let otp = format!("{:06}", 200_000 + (std::process::id() % 700_000));
+        let token = format!("runtime-session-token-{}", std::process::id());
+        let (url, server) = serve_otp_flow(
+            username.clone(),
+            password.clone(),
+            otp.clone(),
+            token.clone(),
+        );
+        let vault = Arc::new(MemoryVault::default());
+        let bridge = DesktopBridge::with_vault(&url, "fixture-fingerprint", vault.clone()).unwrap();
+
+        let capabilities = bridge
+            .handle(Request::GetCapabilities {
+                version: PROTOCOL_VERSION,
+                id: 10,
+            })
+            .await;
+        assert_eq!(capabilities.status, ResponseStatus::Ok);
+        assert_eq!(capabilities.capabilities, Some(Capabilities::wired()));
+        assert!(vault.0.lock().unwrap().is_none());
+
+        let login = bridge
+            .handle(Request::Login {
+                version: PROTOCOL_VERSION,
+                id: 11,
+                username: username.clone(),
+                password: password.clone(),
+            })
+            .await;
+        assert_eq!(login.status, ResponseStatus::Error);
+        assert_eq!(login.error, Some(ErrorCode::OtpRequired));
+        assert!(login.session.is_none());
+        let login_json = String::from_utf8(login.to_json().unwrap()).unwrap();
+        assert!(!login_json.contains(&password));
+        assert!(!login_json.contains("token"));
+        assert!(vault.0.lock().unwrap().is_none());
+
+        let verify = bridge
+            .handle(Request::VerifyOtp {
+                version: PROTOCOL_VERSION,
+                id: 12,
+                code: otp.clone(),
+            })
+            .await;
+        assert_eq!(verify.status, ResponseStatus::Ok);
+        assert_eq!(
+            verify.session,
+            Some(SessionState::Authenticated {
+                username: username.clone(),
+                role: "owner".into(),
+                display_name: "Owner".into(),
+                server_url: url.clone(),
+            })
+        );
+        let verify_json = String::from_utf8(verify.to_json().unwrap()).unwrap();
+        assert!(!verify_json.contains(&token));
+        assert!(!verify_json.contains(&password));
+        assert!(!verify_json.contains(&otp));
+        assert!(!verify_json.contains("token"));
+        assert_eq!(
+            vault
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|session| session.token.as_str()),
+            Some(token.as_str())
+        );
+
+        let status = bridge
+            .handle(Request::GetSessionStatus {
+                version: PROTOCOL_VERSION,
+                id: 13,
+            })
+            .await;
+        assert_eq!(status.status, ResponseStatus::Ok);
+        assert!(matches!(
+            status.session,
+            Some(SessionState::Authenticated { .. })
+        ));
+
+        let logout = bridge
+            .handle(Request::Logout {
+                version: PROTOCOL_VERSION,
+                id: 14,
+            })
+            .await;
+        assert_eq!(logout.status, ResponseStatus::Ok);
+        assert_eq!(logout.session, Some(SessionState::Anonymous));
+        assert!(vault.0.lock().unwrap().is_none());
+        let after = bridge
+            .handle(Request::GetSessionStatus {
+                version: PROTOCOL_VERSION,
+                id: 15,
+            })
+            .await;
+        assert_eq!(after.session, Some(SessionState::Anonymous));
+        let retry_otp = bridge
+            .handle(Request::VerifyOtp {
+                version: PROTOCOL_VERSION,
+                id: 16,
+                code: otp,
+            })
+            .await;
+        assert_eq!(retry_otp.error, Some(ErrorCode::InvalidOtp));
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /api/auth/login "));
+        assert!(requests[1].starts_with("POST /api/auth/verify-otp "));
     }
 }

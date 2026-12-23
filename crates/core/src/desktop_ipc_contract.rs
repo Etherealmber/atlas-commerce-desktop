@@ -286,9 +286,12 @@ impl Response {
     }
 }
 
-/// Facts about the current build's WebView integration. These stay false until
-/// the real host has been exercised end to end; adding Rust code alone does not
-/// flip them. See docs/DEVICE-OFFLINE-STATUS.md.
+/// Facts about the current build's WebView integration. `web_dist_mounted` is
+/// true only for Windows/macOS builds where the default packaged shell mounts
+/// the pinned bundle and a real WebView launch smoke is part of CI. The live
+/// login flag remains false until the pinned frontend itself calls the injected
+/// desktop bridge and that production path is exercised. See
+/// docs/DEVICE-OFFLINE-STATUS.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntegrationReadiness {
     pub web_dist_mounted: bool,
@@ -297,7 +300,7 @@ pub struct IntegrationReadiness {
 
 impl IntegrationReadiness {
     pub const CURRENT: Self = Self {
-        web_dist_mounted: false,
+        web_dist_mounted: cfg!(any(target_os = "windows", target_os = "macos")),
         live_login_ipc: false,
     };
 }
@@ -421,7 +424,10 @@ mod tests {
     #[test]
     fn readiness_is_not_flipped_by_provisional_implementation() {
         let readiness = IntegrationReadiness::CURRENT;
-        assert!(!readiness.web_dist_mounted);
+        assert_eq!(
+            readiness.web_dist_mounted,
+            cfg!(any(target_os = "windows", target_os = "macos"))
+        );
         assert!(!readiness.live_login_ipc);
     }
 }

@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <base href="/" />
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="theme-color" content="#0a0a0a" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Atlas Commerce" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="format-detection" content="telephone=no" />
+    <!-- Favicons — v265 raster brand: light art by default, white art in dark mode -->
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="32x32" media="(prefers-color-scheme: dark)" href="/favicon-32x32-dark.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
+    <link rel="icon" type="image/png" sizes="16x16" media="(prefers-color-scheme: dark)" href="/favicon-16x16-dark.png" />
+    <link rel="shortcut icon" href="/favicon.ico" />
+    <!-- iOS home screen -->
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+        <meta name="description" content="Atlas Commerce — stock, caisse et facturation pour commerces et entrepôts au Maroc." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Atlas Commerce" />
+    <meta property="og:title" content="Atlas Commerce" />
+    <meta property="og:description" content="Atlas Commerce — stock, caisse et facturation pour commerces et entrepôts au Maroc." />
+    <meta property="og:image" content="/og-image.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Atlas Commerce" />
+    <meta name="twitter:description" content="Atlas Commerce — stock, caisse et facturation pour commerces et entrepôts au Maroc." />
+    <meta name="twitter:image" content="/og-image.png" />
+    <title>Atlas Commerce</title>
+    <link rel="preload" href="/fonts/mona-sans/MonaSans-variable.woff2" as="font" type="font/woff2" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Spline+Sans+Mono:wght@500;600&display=swap" rel="stylesheet" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <style>
+      html { --boot-bg: #f5f2eb; --boot-fg: #0f1b2d; --boot-muted: #6b7280; }
+      html[data-theme="dark"] { --boot-bg: #111113; --boot-fg: #e4e4e7; --boot-muted: #a1a1aa; }
+      html, body { margin: 0; background: var(--boot-bg); color: var(--boot-fg); font-family: system-ui, sans-serif; }
+      #root:empty::after {
+        content: 'Chargement…';
+        display: block;
+        text-align: center;
+        padding: 48px;
+        color: var(--boot-muted);
+        font-size: 14px;
+      }
+      #root.boot-slow:empty::after {
+        content: 'Chargement lent — vérifiez le réseau ou actualisez.';
+      }
+      /* L — boot splash: sunburst lockup drawn with CSS keyframes (no images, no JS) */
+      #splash {
+        position: fixed; inset: 0; z-index: 9999; min-height: 100dvh;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 22px; background: var(--boot-bg); color: #0f1115;
+        transition: opacity 0.16s ease;
+      }
+      html[data-theme="dark"] #splash { color: #ffffff; }
+      #splash.sp-hide { opacity: 0; pointer-events: none; }
+      #splash .sp-lockup { display: block; width: min(212px, 58vw); height: auto; overflow: visible; }
+      #splash .sp-ticks line {
+        stroke-dasharray: 1 1; stroke-dashoffset: 1;
+        animation: sp-draw 0.42s cubic-bezier(0.22, 1, 0.36, 1) forwards, sp-wave 1.8s ease-in-out infinite;
+        animation-delay: calc(var(--i) * 30ms), calc(1250ms + var(--i) * 120ms);
+      }
+      #splash .sp-ticks .sp-beam { animation: sp-draw 0.56s cubic-bezier(0.22, 1, 0.36, 1) 0.38s forwards; }
+      #splash .sp-word { clip-path: inset(-4% 100% -4% 0); animation: sp-clip 0.62s cubic-bezier(0.22, 1, 0.36, 1) 0.64s forwards; }
+      #splash .sp-word-ar { display: none; font: 700 145px Tahoma, Arial, sans-serif; }
+      html[data-boot-lang=ar] #splash .sp-word { display: none; }
+      html[data-boot-lang=ar] #splash .sp-word-ar { display: block; }
+      html[data-boot-lang=ar] #splash .sp-ticks { transform: translate(735px, 0) scaleX(-1); }
+      html[data-boot-lang=ar] #splash .sp-text { letter-spacing: 0; }
+      #splash .sp-word path {
+        opacity: 0; transform-box: fill-box; transform: translateX(-35%);
+        animation: sp-letter 0.52s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        animation-delay: calc(660ms + var(--i) * 45ms);
+      }
+      #splash .sp-text {
+        font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase;
+        color: var(--boot-muted); font-weight: 600;
+        opacity: 0; animation: sp-fade 0.4s ease 1.1s forwards;
+      }
+      @keyframes sp-draw { to { stroke-dashoffset: 0; } }
+      @keyframes sp-wave { 0%, 100% { opacity: 1; } 50% { opacity: 0.32; } }
+      @keyframes sp-clip { to { clip-path: inset(-4% -2% -4% 0); } }
+      @keyframes sp-letter { to { opacity: 1; transform: none; } }
+      @keyframes sp-fade { to { opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) {
+        #splash, #splash * { animation: none !important; transition: none !important; }
+        #splash .sp-ticks line { stroke-dashoffset: 0; }
+        #splash .sp-word { clip-path: none; }
+        #splash .sp-word path, #splash .sp-text { opacity: 1; transform: none; }
+      }
+    </style>
+    <script>
+      /* Apply the saved theme before first paint — no white flash in dark mode */
+      (function () {
+        try {
+          var requestedLang = new URLSearchParams(location.search).get('lang');
+          var bootLang = ['ar', 'en', 'fr'].includes(requestedLang) ? requestedLang : localStorage.getItem('atlas_lang');
+          if (bootLang === 'ar' || bootLang === 'en') document.documentElement.setAttribute('data-boot-lang', bootLang);
+          var m = localStorage.getItem('atlas-theme') || 'system';
+          var dark = m === 'dark' ||
+            (m === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var r = document.documentElement;
+          r.setAttribute('data-theme', dark ? 'dark' : 'light');
+          r.classList.toggle('theme-dark', dark);
+          r.style.colorScheme = dark ? 'dark' : 'light';
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', dark ? '#111113' : '#f4f5f7');
+        } catch (e) { /* private mode — default light */ }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-CdeczQeh.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/vendor-react-BcWtUBev.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-xGyDf71H.css">
+  </head>
+  <body>
+    <!-- L — splash: inline SVG sunburst (ticks draw in, beam extends, "Atlas" reveals), CSS only -->
+    <div id="splash" role="status" aria-label="Chargement d’Atlas Commerce">
+      <svg class="sp-lockup" viewBox="0 0 735 252" aria-hidden="true" focusable="false"><g class="sp-ticks" fill="none" stroke="currentColor" stroke-width="9"><line style="--i:0" x1="198.99" y1="156.23" x2="241.48" y2="173.84" pathLength="1"/><line style="--i:1" x1="181.86" y1="181.86" x2="214.39" y2="214.39" pathLength="1"/><line style="--i:2" x1="156.23" y1="198.99" x2="173.84" y2="241.48" pathLength="1"/><line style="--i:3" x1="126" y1="205" x2="126" y2="251" pathLength="1"/><line style="--i:4" x1="95.77" y1="198.99" x2="78.16" y2="241.48" pathLength="1"/><line style="--i:5" x1="70.14" y1="181.86" x2="37.61" y2="214.39" pathLength="1"/><line style="--i:6" x1="53.01" y1="156.23" x2="10.52" y2="173.84" pathLength="1"/><line style="--i:7" x1="47" y1="126" x2="1" y2="126" pathLength="1"/><line style="--i:8" x1="53.01" y1="95.77" x2="10.52" y2="78.16" pathLength="1"/><line style="--i:9" x1="70.14" y1="70.14" x2="37.61" y2="37.61" pathLength="1"/><line style="--i:10" x1="95.77" y1="53.01" x2="78.16" y2="10.52" pathLength="1"/><line style="--i:11" x1="126" y1="47" x2="126" y2="1" pathLength="1"/><line style="--i:12" x1="156.23" y1="53.01" x2="173.84" y2="10.52" pathLength="1"/><line style="--i:13" x1="181.86" y1="70.14" x2="214.39" y2="37.61" pathLength="1"/><line style="--i:14" x1="198.99" y1="95.77" x2="241.48" y2="78.16" pathLength="1"/><line class="sp-beam" x1="126" y1="126" x2="251" y2="126" pathLength="1"/></g><g class="sp-word" fill="currentColor"><path style="--i:0" d="M334.7 182L310.8 182L359.8 48L385.4 48L434.4 182L410.1 182L399 150.4L345.8 150.4L334.7 182ZM352.1 132.2L392.7 132.2L372.4 74.8L352.1 132.2Z"/><path style="--i:1" d="M494.6 182L478.1 182Q468.3 182 461.2 178.9Q454 175.9 450 168.8Q445.9 161.7 445.9 149.6L445.9 149.6L445.9 104.9L429.5 104.9L429.5 85.5L445.9 85.5L448.6 60.1L468.9 60.1L468.9 85.5L495.1 85.5L495.1 104.9L468.9 104.9L468.9 149.6Q468.9 156.9 472.1 159.7Q475.2 162.5 482.7 162.5L482.7 162.5L494.6 162.5L494.6 182Z"/><path style="--i:2" d="M533 182L510.1 182L510.1 44.2L533 44.2L533 182Z"/><path style="--i:3" d="M584.1 184.3L584.1 184.3Q572.3 184.3 564.4 180.3Q556.6 176.3 552.8 169.6Q548.9 162.9 548.9 155L548.9 155Q548.9 145.8 553.6 139.1Q558.3 132.4 567.5 128.7Q576.7 125 590.1 125L590.1 125L614.4 125Q614.4 117.3 612.3 112.2Q610.2 107.2 605.8 104.7Q601.4 102.2 594.5 102.2L594.5 102.2Q586.6 102.2 581.1 105.7Q575.5 109.3 574.2 116.5L574.2 116.5L551.6 116.5Q552.8 106.2 558.5 98.8Q564.2 91.5 573.7 87.3Q583.2 83.2 594.5 83.2L594.5 83.2Q608.1 83.2 617.6 87.9Q627.2 92.6 632.3 101.3Q637.4 110 637.4 122.3L637.4 122.3L637.4 182L617.8 182L615.5 166.5Q613.6 170.3 610.7 173.6Q607.7 176.8 603.9 179.2Q600 181.6 595.2 183Q590.3 184.3 584.1 184.3ZM589.3 166.1L589.3 166.1Q594.9 166.1 599.2 164.1Q603.5 162.1 606.6 158.4Q609.8 154.6 611.5 150Q613.2 145.4 613.8 140.3L613.8 140.3L613.8 139.9L592.6 139.9Q585.9 139.9 581.5 141.5Q577.1 143.1 575.1 146.2Q573.2 149.3 573.2 153.3Q573.2 157.3 575.1 160.2Q577.1 163 580.7 164.6Q584.3 166.1 589.3 166.1Z"/><path style="--i:4" d="M693.6 184.3L693.6 184.3Q680.8 184.3 671.3 180.2Q661.9 176.1 656.4 168.7Q651 161.3 650 151.8L650 151.8L673 151.8Q673.9 155.8 676.4 159.1Q678.9 162.5 683.2 164.4Q687.5 166.3 693.5 166.3L693.5 166.3Q699.2 166.3 702.8 164.7Q706.5 163 708.2 160.4Q709.9 157.7 709.9 154.6L709.9 154.6Q709.9 150 707.4 147.5Q704.9 145.1 700.2 143.6Q695.6 142.2 689 140.8L689 140.8Q682.2 139.5 675.7 137.5Q669.3 135.5 664.3 132.4Q659.2 129.4 656.2 124.6Q653.3 119.8 653.3 112.9L653.3 112.9Q653.3 104.5 657.8 97.8Q662.2 91.1 670.8 87.1Q679.3 83.2 691.2 83.2L691.2 83.2Q708 83.2 718.1 91Q728.1 98.7 729.8 112.7L729.8 112.7L708 112.7Q707 107.3 702.6 104.4Q698.2 101.4 691 101.4L691 101.4Q683.5 101.4 679.6 104.2Q675.6 107 675.6 111.6L675.6 111.6Q675.6 114.4 678 116.8Q680.4 119.2 685 120.8Q689.6 122.5 696.3 124L696.3 124Q707 126.1 715.3 129Q723.5 131.8 728.3 137.4Q733.1 142.9 733.1 153.1L733.1 153.1Q733.3 162.3 728.4 169.4Q723.5 176.4 714.7 180.4Q705.9 184.3 693.6 184.3Z"/></g><text class="sp-word-ar" x="230" y="180" text-anchor="middle" fill="currentColor" lang="ar">أطلس</text></svg>
+      <div class="sp-text">Chargement…</div>
+      <script>if (document.documentElement.dataset.bootLang === "ar") { document.querySelector("#splash .sp-text").textContent = "جارٍ التحميل…"; document.getElementById("splash").setAttribute("aria-label", "جارٍ تحميل أطلس للتجارة"); } else if (document.documentElement.dataset.bootLang === "en") { document.querySelector("#splash .sp-text").textContent = "Loading…"; document.getElementById("splash").setAttribute("aria-label", "Loading Atlas Commerce"); }</script>
+    </div>
+    <div id="root"></div>
+    <script>
+      setTimeout(function () {
+        var r = document.getElementById('root');
+        if (r && !r.children.length) {
+          var sp = document.getElementById('splash');
+          if (sp) sp.remove();
+          r.classList.add('boot-slow');
+          r.innerHTML = '<div style="text-align:center;padding:48px;font-family:system-ui;color:#334">' +
+            '<p style="font-size:15px;margin:0 0 12px">L\'application met trop de temps à démarrer.</p>' +
+            '<button onclick="location.reload()" style="padding:10px 18px;border-radius:10px;border:0;background:#0a0a0a;color:#fff;font-weight:600;cursor:pointer">Actualiser</button>' +
+            '<p style="font-size:12px;color:#6b7280;margin-top:14px">Vérifiez le réseau. Videz le cache du navigateur (Ctrl+Shift+R).</p></div>';
+        }
+      }, 20000);
+    </script>
+  </body>
+</html>
