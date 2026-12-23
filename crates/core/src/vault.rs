@@ -152,6 +152,27 @@ fn remove_snapshot_key_from(store: &impl Store, slot: &str) -> Result<(), VaultE
     store.delete(&snapshot_key_slot(slot)?)
 }
 
+fn rotate_snapshot_key_from(store: &impl Store, slot: &str) -> Result<SnapshotKey, VaultError> {
+    let name = snapshot_key_slot(slot)?;
+    if store.get(&name)?.is_none() {
+        return Err(VaultError::Invalid);
+    }
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| VaultError::Unavailable)?;
+    let key = SnapshotKey::from_bytes(bytes);
+    let encoded = zeroize::Zeroizing::new(hex::encode(bytes));
+    bytes.zeroize();
+    // Replacing the only credential entry removes the old key material. This
+    // single-slot write is not crash-atomic; callers must persist the newly
+    // encrypted envelope only after obtaining the new key and keep a recovery
+    // copy according to policy.
+    store.put(&name, &encoded)?;
+    if store.get(&name)?.as_deref() != Some(encoded.as_str()) {
+        return Err(VaultError::Invalid);
+    }
+    Ok(key)
+}
+
 fn store_session(store: &impl Store, session: &SessionRecord) -> Result<(), VaultError> {
     let server = canonical_origin(&session.server_url)?;
     let username = account(&session.username)?;
@@ -241,6 +262,18 @@ pub fn load_or_create_snapshot_key(slot: &str) -> Result<SnapshotKey, VaultError
 /// The label is invalid or the OS vault is unavailable.
 pub fn remove_snapshot_key(slot: &str) -> Result<(), VaultError> {
     remove_snapshot_key_from(&SystemStore, slot)
+}
+
+/// Replace an existing snapshot key slot with a fresh random key. The old
+/// slot value is overwritten; callers must have re-encrypted every envelope
+/// and should persist the new envelope before treating the rotation as
+/// durable. Missing slots are rejected instead of silently created.
+///
+/// # Errors
+/// The label is invalid, the slot does not exist, or the OS vault fails or
+/// fails to persist exactly.
+pub fn rotate_snapshot_key(slot: &str) -> Result<SnapshotKey, VaultError> {
+    rotate_snapshot_key_from(&SystemStore, slot)
 }
 
 #[cfg(test)]
@@ -433,5 +466,69 @@ mod tests {
                 Err(VaultError::Invalid)
             ));
         }
+    }
+
+    #[test]
+    fn snapshot_rotation_detects_tamper_rejects_old_keys_and_restores_preferences() {
+        use crate::encrypted_snapshot::{
+            SnapshotEnvelopeError, open_preferences_snapshot, reencrypt_preferences_snapshot,
+            seal_preferences_snapshot,
+        };
+        use crate::local_store::{LocalLanguage, LocalPreferences, LocalStore, LocalTheme};
+
+        let root = std::env::temp_dir().join(format!("atlas-rotation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let expected = LocalPreferences {
+            theme: LocalTheme::Dark,
+            language: LocalLanguage::English,
+            reduced_motion: true,
+        };
+        let mut local = LocalStore::open(&root.join("encrypted-source.sqlite")).unwrap();
+        local.put_preferences(None, &expected).unwrap();
+        let plaintext = local.export_display_preferences_snapshot().unwrap();
+        drop(local);
+
+        let key_store = MemoryStore::default();
+        let old_key = load_or_create_snapshot_key_from(&key_store, "rotation-slot").unwrap();
+        let original = seal_preferences_snapshot(&old_key, &plaintext).unwrap();
+
+        let mut tampered = original.as_bytes().to_vec();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            open_preferences_snapshot(&old_key, &tampered),
+            Err(SnapshotEnvelopeError::Authentication)
+        );
+        let wrong_key = load_or_create_snapshot_key_from(&key_store, "other-slot").unwrap();
+        assert_eq!(
+            open_preferences_snapshot(&wrong_key, original.as_bytes()),
+            Err(SnapshotEnvelopeError::Authentication)
+        );
+        assert!(matches!(
+            rotate_snapshot_key_from(&key_store, "missing-slot"),
+            Err(VaultError::Invalid)
+        ));
+
+        let new_key = rotate_snapshot_key_from(&key_store, "rotation-slot").unwrap();
+        let rotated =
+            reencrypt_preferences_snapshot(&old_key, &new_key, original.as_bytes()).unwrap();
+        assert_ne!(rotated.as_bytes(), original.as_bytes());
+        assert_eq!(
+            open_preferences_snapshot(&old_key, rotated.as_bytes()),
+            Err(SnapshotEnvelopeError::Authentication)
+        );
+        assert_eq!(
+            open_preferences_snapshot(&new_key, original.as_bytes()),
+            Err(SnapshotEnvelopeError::Authentication)
+        );
+        let restored_bytes = open_preferences_snapshot(&new_key, rotated.as_bytes()).unwrap();
+        let restored = LocalStore::import_display_preferences_snapshot(&restored_bytes).unwrap();
+        assert_eq!(restored.get_preferences().unwrap().unwrap().1, expected);
+        assert!(restored.check_integrity().is_ok());
+        let reloaded = load_or_create_snapshot_key_from(&key_store, "rotation-slot").unwrap();
+        assert_eq!(
+            open_preferences_snapshot(&reloaded, rotated.as_bytes()).unwrap(),
+            plaintext
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

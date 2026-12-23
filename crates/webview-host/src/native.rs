@@ -6,12 +6,13 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use crate::bridge::DesktopBridge;
-use atlas_core::desktop_ipc_contract::{ErrorCode, Response, parse_request};
-use atlas_core::web_dist::{CONTENT_SECURITY_POLICY, IPC_PATH, WebBundle, WebBundleError};
+use crate::bridge::{DesktopBridge, IpcDispatcher};
+use atlas_core::desktop_ipc_contract::{Response, parse_request};
+use atlas_core::web_dist::{IPC_PATH, WebBundle, WebBundleError};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::run_return::EventLoopExtRunReturn;
@@ -86,15 +87,15 @@ fn response(
     status: StatusCode,
     content_type: &'static str,
     body: Vec<u8>,
-    html: bool,
+    csp: Option<&str>,
 ) -> HttpResponse<Cow<'static, [u8]>> {
     let mut builder = HttpResponse::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
         .header("X-Content-Type-Options", "nosniff")
         .header("Referrer-Policy", "no-referrer");
-    if html {
-        builder = builder.header("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+    if let Some(policy) = csp {
+        builder = builder.header("Content-Security-Policy", policy);
     }
     match builder.body(Cow::Owned(body)) {
         Ok(response) => response,
@@ -111,7 +112,7 @@ fn plain_error(status: StatusCode, message: &'static str) -> HttpResponse<Cow<'s
         status,
         "text/plain; charset=utf-8",
         message.as_bytes().to_vec(),
-        false,
+        None,
     )
 }
 
@@ -120,11 +121,15 @@ fn json_error(status: StatusCode, body: &'static [u8]) -> HttpResponse<Cow<'stat
         status,
         "application/json; charset=utf-8",
         body.to_vec(),
-        false,
+        None,
     )
 }
 
-fn asset_response(bundle: &WebBundle, path: &str) -> HttpResponse<Cow<'static, [u8]>> {
+fn asset_response(
+    bundle: &WebBundle,
+    path: &str,
+    server_url: &str,
+) -> HttpResponse<Cow<'static, [u8]>> {
     // The local desktop origin is already offline-capable. Leaving the web
     // PWA service worker active can intercept later navigations with its
     // cached "Offline" fallback on custom-scheme origins, so it is disabled.
@@ -132,12 +137,16 @@ fn asset_response(bundle: &WebBundle, path: &str) -> HttpResponse<Cow<'static, [
         return plain_error(StatusCode::NOT_FOUND, "Not found");
     }
     match bundle.get(path) {
-        Ok(Some(asset)) => response(
-            StatusCode::OK,
-            asset.content_type,
-            asset.bytes,
-            asset.is_html,
-        ),
+        Ok(Some(asset)) if asset.is_html => {
+            match bundle.content_security_policy(Some(server_url)) {
+                Ok(csp) => response(StatusCode::OK, asset.content_type, asset.bytes, Some(&csp)),
+                Err(_) => plain_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Content policy unavailable",
+                ),
+            }
+        }
+        Ok(Some(asset)) => response(StatusCode::OK, asset.content_type, asset.bytes, None),
         Ok(None) => plain_error(StatusCode::NOT_FOUND, "Not found"),
         Err(WebBundleError::UnsafePath) => plain_error(StatusCode::FORBIDDEN, "Forbidden"),
         Err(WebBundleError::TooLarge) => {
@@ -147,25 +156,10 @@ fn asset_response(bundle: &WebBundle, path: &str) -> HttpResponse<Cow<'static, [
     }
 }
 
-fn dispatch_ipc(
-    bridge: &Arc<Mutex<DesktopBridge>>,
-    body: &[u8],
-) -> HttpResponse<Cow<'static, [u8]>> {
-    let request = match parse_request(body) {
-        Ok(request) => request,
-        Err(_) => return json_error(StatusCode::BAD_REQUEST, br#"{"error":"invalid_request"}"#),
-    };
-    let id = request.id();
-    let response = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => match bridge.lock() {
-            Ok(mut guard) => runtime.block_on(guard.handle(request)),
-            Err(_) => Response::error(id, ErrorCode::Internal),
-        },
-        Err(_) => Response::error(id, ErrorCode::Internal),
-    };
+/// Upper bound enforced by the worker for every IPC request.
+pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn encode_response(response: Response) -> HttpResponse<Cow<'static, [u8]>> {
     match response.to_json() {
         Ok(json) => response_json(json),
         Err(_) => json_error(
@@ -180,7 +174,7 @@ fn response_json(body: Vec<u8>) -> HttpResponse<Cow<'static, [u8]>> {
         StatusCode::OK,
         "application/json; charset=utf-8",
         body,
-        false,
+        None,
     )
 }
 
@@ -196,9 +190,8 @@ pub fn run(
     smoke_test: bool,
 ) -> Result<(), String> {
     let bundle = Arc::new(WebBundle::open(dist).map_err(|error| error.to_string())?);
-    let bridge = Arc::new(Mutex::new(
-        DesktopBridge::new(server_url, fingerprint).map_err(str::to_owned)?,
-    ));
+    let bridge = Arc::new(DesktopBridge::new(server_url, fingerprint).map_err(str::to_owned)?);
+    let ipc = IpcDispatcher::spawn(bridge, IPC_REQUEST_TIMEOUT);
     let mut event_loop: EventLoop<()> = EventLoop::new();
     let loop_proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -208,7 +201,7 @@ pub fn run(
         .map_err(|error| format!("window unavailable: {error}"))?;
 
     let asset_bundle = Arc::clone(&bundle);
-    let ipc_bridge = Arc::clone(&bridge);
+    let csp_server_url = server_url.to_owned();
     let script = if smoke_test {
         format!("{BRIDGE_INIT_SCRIPT}\n{SMOKE_SCRIPT}")
     } else {
@@ -226,7 +219,7 @@ pub fn run(
     }));
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_initialization_script(script)
-        .with_custom_protocol("atlas".into(), move |_id, request| {
+        .with_asynchronous_custom_protocol("atlas".into(), move |_id, request, responder| {
             if smoke_test {
                 if let Ok(mut log) = std::fs::OpenOptions::new()
                     .create(true)
@@ -244,18 +237,37 @@ pub fn run(
             }
             if request.uri().path() == IPC_PATH {
                 if *request.method() != Method::POST {
-                    return json_error(
+                    responder.respond(json_error(
                         StatusCode::METHOD_NOT_ALLOWED,
                         br#"{"error":"method_not_allowed"}"#,
-                    );
+                    ));
+                    return;
                 }
-                return dispatch_ipc(&ipc_bridge, request.body());
+                let request = match parse_request(request.body()) {
+                    Ok(request) => request,
+                    Err(_) => {
+                        responder.respond(json_error(
+                            StatusCode::BAD_REQUEST,
+                            br#"{"error":"invalid_request"}"#,
+                        ));
+                        return;
+                    }
+                };
+                // Enqueue and return to the WebView event loop immediately.
+                ipc.dispatch(request, move |response| {
+                    responder.respond(encode_response(response));
+                });
+                return;
             }
             if *request.method() != Method::GET && *request.method() != Method::HEAD {
-                return plain_error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+                responder.respond(plain_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "Method not allowed",
+                ));
+                return;
             }
             let path = request.uri().path().to_owned();
-            asset_response(&asset_bundle, &path)
+            responder.respond(asset_response(&asset_bundle, &path, &csp_server_url));
         })
         .with_url("atlas://localhost/");
     #[cfg(target_os = "windows")]
@@ -321,5 +333,40 @@ mod tests {
         assert!(BRIDGE_INIT_SCRIPT.contains("verifyOtp"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("token"));
         assert!(BRIDGE_INIT_SCRIPT.contains("/__atlas/ipc"));
+    }
+
+    #[test]
+    fn html_responses_carry_the_computed_csp_header_and_nosniff() {
+        let typed = response(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            b"<html></html>".to_vec(),
+            Some("default-src 'self'; script-src 'self' 'sha256-AAAA'"),
+        );
+        assert_eq!(
+            typed
+                .headers()
+                .get("Content-Security-Policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "default-src 'self'; script-src 'self' 'sha256-AAAA'"
+        );
+        assert_eq!(
+            typed
+                .headers()
+                .get("X-Content-Type-Options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        let asset = response(
+            StatusCode::OK,
+            "text/javascript; charset=utf-8",
+            b"export {}".to_vec(),
+            None,
+        );
+        assert!(asset.headers().get("Content-Security-Policy").is_none());
     }
 }

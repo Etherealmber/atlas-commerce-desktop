@@ -13,7 +13,7 @@ use std::io;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAGIC: [u8; 8] = *b"ATLSNP01";
 const FORMAT_VERSION: u8 = 1;
@@ -179,6 +179,22 @@ pub fn open_preferences_snapshot(
             },
         )
         .map_err(|_| SnapshotEnvelopeError::Authentication)
+}
+
+/// Re-encrypt a validated display-preferences envelope under a new key.
+/// The decrypted intermediate is zeroized. The caller is responsible for
+/// persisting the rotated envelope before removing or overwriting the old key.
+///
+/// # Errors
+/// The old envelope does not authenticate with `old_key`, or sealing with
+/// `new_key` fails.
+pub fn reencrypt_preferences_snapshot(
+    old_key: &SnapshotKey,
+    new_key: &SnapshotKey,
+    envelope: &[u8],
+) -> Result<SealedPreferencesSnapshot, SnapshotEnvelopeError> {
+    let plaintext = Zeroizing::new(open_preferences_snapshot(old_key, envelope)?);
+    seal_preferences_snapshot(new_key, plaintext.as_slice())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

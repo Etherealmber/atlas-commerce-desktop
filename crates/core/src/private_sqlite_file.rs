@@ -3,6 +3,16 @@
 //! This module is not used by `LocalStore`, SQLite, backup or application
 //! startup. It does not secure files subsequently created by SQLite itself.
 //! The database remains unencrypted and unsuitable for credentials.
+//!
+//! Windows remains a deliberate typed `io::ErrorKind::Unsupported` fail-closed
+//! path. Owner-only protection there requires Win32 not exposed by std:
+//! `CreateFileW` with reparse-point flags, `GetTokenInformation(TokenUser)` for
+//! the current SID, an explicit DACL built with `SetEntriesInAclW` (current
+//! user only, protected from inheritance) and `SetSecurityInfo` with
+//! `PROTECTED_DACL_SECURITY_INFORMATION`. The crate has no reviewed Windows
+//! ACL helper and the Windows CI runner cannot validate privilege/ACL edge
+//! cases here yet, so it never falls back to a default ACL or `chmod`-style
+//! approximation.
 
 use std::fs::File;
 use std::io;

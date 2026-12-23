@@ -219,6 +219,8 @@ pub enum ErrorCode {
     RateLimited,
     VaultUnavailable,
     Transport,
+    Timeout,
+    Cancelled,
     Internal,
 }
 
@@ -404,6 +406,8 @@ mod tests {
             (ErrorCode::RateLimited, "rate_limited"),
             (ErrorCode::VaultUnavailable, "vault_unavailable"),
             (ErrorCode::Transport, "transport"),
+            (ErrorCode::Timeout, "timeout"),
+            (ErrorCode::Cancelled, "cancelled"),
             (ErrorCode::Internal, "internal"),
         ] {
             let response = Response::error(9, code);

@@ -4,7 +4,8 @@
 //! returns a token to JavaScript. Production implementations persist sessions
 //! only in the OS vault; the generic `LocalStore` is not involved.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use atlas_api::ApiClient;
 use atlas_core::SessionRecord;
@@ -49,8 +50,8 @@ pub struct DesktopBridge {
     fingerprint: String,
     client: ApiClient,
     vault: Arc<dyn SessionVault>,
-    session: Option<SessionRecord>,
-    pending_otp: Option<PendingLogin>,
+    session: RwLock<Option<SessionRecord>>,
+    pending_otp: Mutex<Option<PendingLogin>>,
 }
 
 impl DesktopBridge {
@@ -79,13 +80,13 @@ impl DesktopBridge {
             concat!("atlas-commerce-desktop/", env!("CARGO_PKG_VERSION")),
         )
         .map_err(|_| "HTTP client unavailable")?;
-        let mut bridge = Self {
+        let bridge = Self {
             server_url: server_url.clone(),
             fingerprint: fingerprint.to_owned(),
             client,
             vault,
-            session: None,
-            pending_otp: None,
+            session: RwLock::new(None),
+            pending_otp: Mutex::new(None),
         };
         if let Ok(Some(session)) = bridge.vault.load(&server_url)
             && session.server_url == server_url
@@ -93,7 +94,10 @@ impl DesktopBridge {
             && !session.username.trim().is_empty()
         {
             bridge.client.set_token(Some(session.token.clone()));
-            bridge.session = Some(session);
+            *bridge
+                .session
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
         }
         Ok(bridge)
     }
@@ -109,7 +113,11 @@ impl DesktopBridge {
     }
 
     fn session_state(&self) -> SessionState {
-        match &self.session {
+        let session = self
+            .session
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match session.as_ref() {
             None => SessionState::Anonymous,
             Some(session) => SessionState::Authenticated {
                 username: session.username.clone(),
@@ -122,7 +130,7 @@ impl DesktopBridge {
 
     /// Dispatch one already-validated typed request. Never panics on backend
     /// errors and never returns a token or raw backend message.
-    pub async fn handle(&mut self, request: Request) -> Response {
+    pub async fn handle(&self, request: Request) -> Response {
         let id = request.id();
         match request {
             Request::GetCapabilities { .. } => Response::capabilities(id, Capabilities::wired()),
@@ -137,7 +145,12 @@ impl DesktopBridge {
                 }
             }
             Request::VerifyOtp { code, .. } => {
-                let Some(pending) = self.pending_otp.take() else {
+                let pending = self
+                    .pending_otp
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let Some(pending) = pending else {
                     return Response::error(id, ErrorCode::InvalidOtp);
                 };
                 match self
@@ -153,26 +166,43 @@ impl DesktopBridge {
                             == atlas_core::desktop_ipc_contract::ResponseStatus::Error
                             && response.error == Some(ErrorCode::InvalidOtp)
                         {
-                            self.pending_otp = Some(pending);
+                            *self
+                                .pending_otp
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pending);
                         }
                         response
                     }
                     Err(error) => {
                         if matches!(error.code.as_deref(), Some("BAD_OTP" | "OTP_EXPIRED")) {
-                            self.pending_otp = Some(pending);
+                            *self
+                                .pending_otp
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pending);
                         }
                         Response::error(id, map_api_error(&error))
                     }
                 }
             }
             Request::Logout { .. } => {
-                if let Some(session) = self.session.clone()
+                let session = self
+                    .session
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if let Some(session) = session
                     && self.vault.remove(&session).is_err()
                 {
                     return Response::error(id, ErrorCode::VaultUnavailable);
                 }
-                self.session = None;
-                self.pending_otp = None;
+                *self
+                    .session
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                *self
+                    .pending_otp
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 self.client.set_token(None);
                 Response::ok(id, Some(SessionState::Anonymous))
             }
@@ -180,7 +210,7 @@ impl DesktopBridge {
     }
 
     fn finish_login(
-        &mut self,
+        &self,
         id: u64,
         response: atlas_api::LoginResponse,
         username_fallback: String,
@@ -188,7 +218,10 @@ impl DesktopBridge {
     ) -> Response {
         if response.needs_otp {
             if let Some(password) = password {
-                self.pending_otp = Some(PendingLogin {
+                *self
+                    .pending_otp
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PendingLogin {
                     username: username_fallback,
                     password: Zeroizing::new(password),
                 });
@@ -221,8 +254,14 @@ impl DesktopBridge {
             display_name: session.display_name.clone(),
             server_url: session.server_url.clone(),
         };
-        self.session = Some(session);
-        self.pending_otp = None;
+        *self
+            .session
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+        *self
+            .pending_otp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         Response::ok(id, Some(state))
     }
 }
@@ -240,13 +279,94 @@ fn map_api_error(error: &atlas_api::ApiError) -> ErrorCode {
     }
 }
 
+struct IpcJob {
+    request: Request,
+    reply: Box<dyn FnOnce(Response) + Send + 'static>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Async worker used by the WebView custom-scheme handler. Dispatching only
+/// enqueues work; no HTTP request or vault operation runs on the UI loop.
+#[derive(Clone)]
+pub struct IpcDispatcher {
+    sender: tokio::sync::mpsc::UnboundedSender<IpcJob>,
+    shutdown: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl IpcDispatcher {
+    /// Start one named worker thread with a current-thread Tokio runtime. Each
+    /// request runs as its own task so slow login/OTP calls do not delay
+    /// capabilities or session-status reads on the same bridge.
+    #[must_use]
+    pub fn spawn(bridge: Arc<DesktopBridge>, timeout: Duration) -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<IpcJob>();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let shutdown = Arc::new(shutdown);
+        let _ = std::thread::Builder::new()
+            .name("atlas-ipc-worker".to_owned())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    while let Some(job) = receiver.recv().await {
+                        let bridge = Arc::clone(&bridge);
+                        let id = job.request.id();
+                        tokio::spawn(async move {
+                            let response = tokio::select! {
+                                result = tokio::time::timeout(timeout, bridge.handle(job.request)) => {
+                                    result.unwrap_or_else(|_| Response::error(id, ErrorCode::Timeout))
+                                }
+                                _ = cancelled(job.cancel) => Response::error(id, ErrorCode::Cancelled),
+                            };
+                            (job.reply)(response);
+                        });
+                    }
+                });
+            });
+        Self { sender, shutdown }
+    }
+
+    /// Enqueue one typed request. The reply callback runs exactly once on the
+    /// worker thread, or immediately with `internal` if the worker is gone.
+    pub fn dispatch<F>(&self, request: Request, reply: F)
+    where
+        F: FnOnce(Response) + Send + 'static,
+    {
+        let id = request.id();
+        let job = IpcJob {
+            request,
+            reply: Box::new(reply),
+            cancel: self.shutdown.subscribe(),
+        };
+        if let Err(error) = self.sender.send(job) {
+            let job = error.0;
+            (job.reply)(Response::error(id, ErrorCode::Internal));
+        }
+    }
+
+    /// Cancel all in-flight requests. Used when the WebView shell closes.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+async fn cancelled(mut receiver: tokio::sync::watch::Receiver<bool>) {
+    if *receiver.borrow() {
+        return;
+    }
+    let _ = receiver.changed().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use atlas_core::desktop_ipc_contract::{PROTOCOL_VERSION, ResponseStatus};
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::Mutex;
 
     #[derive(Default)]
     struct MemoryVault(Mutex<Option<SessionRecord>>);
@@ -294,6 +414,205 @@ mod tests {
         (format!("http://{address}"), job)
     }
 
+    fn serve_blocked_login(
+        body: String,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<String>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 2048];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+                if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = arrived_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes());
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        (format!("http://{address}"), arrived_rx, release_tx, job)
+    }
+
+    fn login_body() -> String {
+        r#"{"success":true,"needs_otp":false,"token":"fictional-session-token","username":"owner","role":"owner","display_name":"Owner"}"#.to_owned()
+    }
+
+    #[test]
+    fn slow_login_does_not_block_capabilities_or_session_status() {
+        let (url, arrived, release, server) = serve_blocked_login(login_body());
+        let bridge = Arc::new(
+            DesktopBridge::with_vault(
+                &url,
+                "fixture-fingerprint",
+                Arc::new(MemoryVault::default()),
+            )
+            .unwrap(),
+        );
+        let dispatcher = IpcDispatcher::spawn(bridge, Duration::from_secs(3));
+        let (login_tx, login_rx) = std::sync::mpsc::channel();
+        let login_password = format!("slow-login-password-{}", std::process::id());
+        dispatcher.dispatch(
+            Request::Login {
+                version: PROTOCOL_VERSION,
+                id: 100,
+                username: "owner".into(),
+                password: login_password,
+            },
+            move |response| {
+                let _ = login_tx.send(response);
+            },
+        );
+        arrived
+            .recv_timeout(Duration::from_secs(2))
+            .expect("login request did not reach the blocked server");
+
+        let (capabilities_tx, capabilities_rx) = std::sync::mpsc::channel();
+        dispatcher.dispatch(
+            Request::GetCapabilities {
+                version: PROTOCOL_VERSION,
+                id: 101,
+            },
+            move |response| {
+                let _ = capabilities_tx.send(response);
+            },
+        );
+        let capabilities = capabilities_rx
+            .recv_timeout(Duration::from_millis(750))
+            .expect("get_capabilities was blocked by the slow login");
+        assert_eq!(capabilities.status, ResponseStatus::Ok);
+
+        let (status_tx, status_rx) = std::sync::mpsc::channel();
+        dispatcher.dispatch(
+            Request::GetSessionStatus {
+                version: PROTOCOL_VERSION,
+                id: 102,
+            },
+            move |response| {
+                let _ = status_tx.send(response);
+            },
+        );
+        let status = status_rx
+            .recv_timeout(Duration::from_millis(750))
+            .expect("get_session_status was blocked by the slow login");
+        assert_eq!(status.status, ResponseStatus::Ok);
+        assert_eq!(status.session, Some(SessionState::Anonymous));
+        assert!(login_rx.try_recv().is_err(), "login completed too early");
+
+        release.send(()).unwrap();
+        let login = login_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("login did not finish after server release");
+        assert_eq!(login.status, ResponseStatus::Ok);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn slow_login_times_out_without_blocking_and_maps_explicitly() {
+        let (url, arrived, release, server) = serve_blocked_login(login_body());
+        let bridge = Arc::new(
+            DesktopBridge::with_vault(
+                &url,
+                "fixture-fingerprint",
+                Arc::new(MemoryVault::default()),
+            )
+            .unwrap(),
+        );
+        let dispatcher = IpcDispatcher::spawn(bridge, Duration::from_millis(150));
+        let (login_tx, login_rx) = std::sync::mpsc::channel();
+        dispatcher.dispatch(
+            Request::Login {
+                version: PROTOCOL_VERSION,
+                id: 200,
+                username: "owner".into(),
+                password: format!("timeout-password-{}", std::process::id()),
+            },
+            move |response| {
+                let _ = login_tx.send(response);
+            },
+        );
+        arrived
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked server did not receive request");
+        let response = login_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("timeout response was not delivered");
+        assert_eq!(response.status, ResponseStatus::Error);
+        assert_eq!(response.error, Some(ErrorCode::Timeout));
+
+        let (caps_tx, caps_rx) = std::sync::mpsc::channel();
+        dispatcher.dispatch(
+            Request::GetCapabilities {
+                version: PROTOCOL_VERSION,
+                id: 201,
+            },
+            move |response| {
+                let _ = caps_tx.send(response);
+            },
+        );
+        let caps = caps_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker did not stay responsive after timeout");
+        assert_eq!(caps.status, ResponseStatus::Ok);
+        let _ = release.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_cancels_in_flight_login_with_cancelled_code() {
+        let (url, arrived, release, server) = serve_blocked_login(login_body());
+        let bridge = Arc::new(
+            DesktopBridge::with_vault(
+                &url,
+                "fixture-fingerprint",
+                Arc::new(MemoryVault::default()),
+            )
+            .unwrap(),
+        );
+        let dispatcher = IpcDispatcher::spawn(bridge, Duration::from_secs(5));
+        let (login_tx, login_rx) = std::sync::mpsc::channel();
+        dispatcher.dispatch(
+            Request::Login {
+                version: PROTOCOL_VERSION,
+                id: 300,
+                username: "owner".into(),
+                password: format!("cancel-password-{}", std::process::id()),
+            },
+            move |response| {
+                let _ = login_tx.send(response);
+            },
+        );
+        arrived
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked server did not receive request");
+        dispatcher.shutdown();
+        let response = login_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancellation response was not delivered");
+        assert_eq!(response.status, ResponseStatus::Error);
+        assert_eq!(response.error, Some(ErrorCode::Cancelled));
+        let _ = release.send(());
+        server.join().unwrap();
+    }
+
     #[tokio::test]
     async fn login_session_status_logout_round_trip_over_typed_bridge() {
         let (url, server) = serve_once(
@@ -301,8 +620,7 @@ mod tests {
             r#"{"success":true,"needs_otp":false,"token":"fictional-session-token","username":"owner","role":"owner","display_name":"Owner"}"#,
         );
         let vault = Arc::new(MemoryVault::default());
-        let mut bridge =
-            DesktopBridge::with_vault(&url, "fixture-fingerprint", vault.clone()).unwrap();
+        let bridge = DesktopBridge::with_vault(&url, "fixture-fingerprint", vault.clone()).unwrap();
         let capabilities = bridge
             .handle(Request::GetCapabilities {
                 version: PROTOCOL_VERSION,
@@ -376,7 +694,7 @@ mod tests {
             r#"{"success":false,"error":"Identifiants incorrects.","code":"BAD_PASSWORD"}"#,
         );
         let vault = Arc::new(MemoryVault::default());
-        let mut bridge = DesktopBridge::with_vault(&url, "fixture-fingerprint", vault).unwrap();
+        let bridge = DesktopBridge::with_vault(&url, "fixture-fingerprint", vault).unwrap();
         let wrong_password = format!("wrong-password-{}", std::process::id());
         let response = bridge
             .handle(Request::Login {

@@ -36,25 +36,40 @@ tokens or menus. Rust provides the backend and typed IPC, vault, storage, sync
 and OS integration. Local packaged assets, a restricted origin and CSP, and a
 validated IPC boundary are prerequisites. This slice adds a bounded local
 bundle resolver (`atlas_core::web_dist`) and an opt-in Wry host on Windows and
-macOS that serves the bundle over one custom scheme; it is not wired into the
-default packaged application and has no Linux WebView host yet. Using the same
-bundle is the intended way to preserve UI behavior, not evidence of 100%
-parity until packaged platform behavior and interactions are measured. The
-existing egui application remains the running fallback.
+macOS that serves the pinned bundle over one custom scheme. The web submodule
+is synced to the merged web-core PR #361 merge commit
+`44b34fbcc422d42fe2907a0736623f29aa05f560`, but the host is not wired into the
+default packaged application. Linux remains an explicit compile-time gate:
+Wry's GTK/WebKit2GTK 4.1 backend is not installed across the current CI and
+CodeQL Linux setup, so the Linux host binary prints that fact and exits rather
+than falling back. Using the same bundle is the intended way to preserve UI
+behavior, not evidence of 100% parity until packaged platform behavior and
+interactions are measured. The existing egui application remains the fallback.
 
 `desktop_ipc_contract` protocol v2 defines typed capability, login, OTP,
 session-status and logout requests plus a bounded response projection with an
 allowlisted error vocabulary. No response carries a token, and request Debug
-output redacts the password. `atlas-webview-host` adds a stateful Rust bridge
+output redacts the password. Errors include explicit `timeout` and `cancelled`
+classes. `atlas-webview-host` adds a stateful Rust bridge
 that calls the existing API login endpoint, persists only a successful session
 in the OS vault, exposes anonymous/authenticated state and clears both on
-logout. Unit tests use a local mock HTTP server and an in-memory vault; the
-Linux OS-vault fixture additionally exercises snapshot-key storage through the
-real Secret Service. The Wry host serves local assets and injects a typed
-`window.atlasDesktop` fetch bridge, but it is an opt-in Windows/macOS binary,
-not the default shell, and the pinned frontend does not call that bridge yet.
-No real WebView login round trip, origin/CSP enforcement inside each engine,
-or packaged platform behavior has been exercised end to end.
+logout. The custom-scheme handler only copies the request body and enqueues it
+on a Tokio worker thread; it never runs HTTP or vault calls on the WebView UI
+loop. Each request is bounded by a 20-second worker timeout, is cancelled with
+a typed `cancelled` response when the shell shuts down, and slow-login tests
+prove concurrent capabilities/session-status responses remain timely. Unit
+tests use a local mock HTTP server and an in-memory vault; the Linux OS-vault
+fixture additionally exercises snapshot-key storage through the real Secret
+Service. The Wry host serves local assets with a per-index CSP whose
+`script-src` uses exact SHA-256 hashes of inline bootstrap scripts and no
+`'unsafe-inline'`; `style-src` still permits inline style attributes. It
+injects a typed `window.atlasDesktop` fetch bridge, but it is an opt-in
+Windows/macOS binary, not the default shell, and the pinned frontend does not
+call that bridge yet. The packaging workflow now builds, smoke-checks `--help`
+and uploads the host binary alongside the desktop binary as CI artifacts; it
+is not embedded in the Windows/Linux installers. No real WebView login round
+trip, per-engine CSP enforcement, or packaged release behavior has been
+exercised end to end.
 `IntegrationReadiness::CURRENT` keeps both `web_dist_mounted` and
 `live_login_ipc` false until that happens.
 
@@ -79,7 +94,12 @@ An isolated `private_sqlite_file` helper on Linux and macOS can exclusively
 create empty, fixed-name files with mode 0600 relative to a caller-provided
 directory handle after checking owner and mode 0700. It uses descriptor-relative
 creation and refuses existing entries. On macOS it also rejects extended ACLs
-on the directory and created file; Windows remains unsupported. It does not
+on the directory and created file; Windows remains unsupported. The exact Win32
+constraint is documented in `private_sqlite_file`: owner-only DACL work needs
+`CreateFileW` reparse flags, `GetTokenInformation(TokenUser)`, an explicit
+`SetEntriesInAclW` DACL with inheritance removed and
+`SetSecurityInfo(PROTECTED_DACL_SECURITY_INFORMATION)`; no reviewed helper is
+present and the Windows CI test asserts the typed `Unsupported` path. It does not
 open or validate the directory path, is not used by `LocalStore`, and does not
 control SQLite-created journal/WAL/shared-memory files. An isolated test checks
 that pre-existing symlinks and hard links at each fixed name are rejected without
@@ -102,9 +122,11 @@ choosing it. Define key rotation, recovery when the vault is unavailable,
 account/server isolation, integrity verification and restore to a new device.
 Do not silently fall back to plaintext, a hardcoded key, or an in-memory vault.
 Encrypted backups need explicit user-controlled recovery material; credentials
-and OS-vault entries remain excluded. The isolated envelope and a narrow
-OS-vault snapshot-key slot exist below; rotation, recovery, full-store
-encryption and application wiring remain unimplemented.
+and OS-vault entries remain excluded. The isolated envelope, a narrow OS-vault
+snapshot-key slot, local rotation/re-encryption primitives and a rotation/
+tamper/wrong-key/restore test exist below; automatic rotation scheduling,
+recovery when the vault is unavailable, full-store encryption and application
+wiring remain unimplemented.
 
 `encrypted_snapshot` seals only the already allowlisted display-preferences
 snapshot bytes in a bounded, versioned XChaCha20-Poly1305 envelope. The header
@@ -117,11 +139,17 @@ macOS rejects extended ACLs. Windows still returns `Unsupported`; no Windows
 ACL enforcement exists. `vault::load_or_create_snapshot_key` now creates a
 random 32-byte key and stores its hex form under a hashed slot label in the OS
 credential vault; it returns an opaque, zeroizing `SnapshotKey`, verifies the
-write by reading it back, and has a matching remove operation. It has
-in-memory unit tests and an isolated Linux Secret Service fixture. Concurrent
-first creation of the same slot is not atomic and must be quiesced by the
-caller. The helper is not wired to the app, `LocalStore`, rotation, recovery,
-account/server key isolation, a backup lifecycle or restore.
+write by reading it back, and has matching rotate and remove operations
+(`rotate_snapshot_key` rejects missing slots and overwrites the old value).
+`reencrypt_preferences_snapshot` re-encrypts with a new key while zeroizing the
+decrypted intermediate. The unit test covers rotation, tamper and wrong-key
+rejection, old-key invalidation and a clean `LocalStore` snapshot import; an
+isolated Linux Secret Service fixture covers the real vault slot lifecycle.
+The slot write is not crash-atomic and concurrent first creation is not
+atomic; callers must quiesce and persist the rotated envelope before treating
+rotation as durable. The helper is not wired to the app, `LocalStore`, a
+rotation scheduler, account/server key isolation, a backup lifecycle or
+restore.
 `SnapshotKey::from_bytes` remains a low-level/test constructor and must not be
 used as a production key-management substitute. The generic plaintext store
 and unencrypted preferences export/importer are unchanged.
@@ -135,9 +163,10 @@ This is only an accidental-misuse guard: free-text values, IDs, encoded data,
 unknown keys and records or journals already on disk can still contain secrets.
 It does **not enforce credential exclusion**. Denylist rejections return the
 same generic `StoreError::InvalidRecord` used for malformed records; no rejected
-content is included in that error. There is no LocalStore-to-IPC error mapping:
-the placeholder IPC always responds unsupported and is not wired to storage.
-Keep the store disconnected; no new IPC or encrypted-store interface accepts
+content is included in that error. The typed IPC bridge accepts login/OTP
+credentials only in its in-memory request path for the configured API call and
+never dispatches to `LocalStore`; responses are token-free projections.
+Keep the store disconnected; no new encrypted-store interface accepts
 credential payloads, and credentials must remain in the OS vault.
 
 ### Proposed file and backup boundary (partial groundwork only)
