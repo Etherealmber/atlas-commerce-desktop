@@ -24,6 +24,7 @@ pub mod update_feed;
 pub mod vault;
 pub mod vault_authority;
 pub mod vault_worker;
+pub mod web_dist;
 pub mod webview_policy;
 
 pub use deep_link::{QrTokenParser, VerifyLink};

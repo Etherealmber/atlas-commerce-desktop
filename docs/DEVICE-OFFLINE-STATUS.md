@@ -34,22 +34,29 @@ The target is the exact pinned `web/atlas-commerce` React + Vite `dist/` bundle
 rendered in a Rust WebView shell, not a native rewrite of web buttons, settings,
 tokens or menus. Rust provides the backend and typed IPC, vault, storage, sync
 and OS integration. Local packaged assets, a restricted origin and CSP, and a
-validated IPC boundary are prerequisites; none is implemented here. Using the
-same bundle is the intended way to preserve UI behavior, not evidence of 100%
+validated IPC boundary are prerequisites. This slice adds a bounded local
+bundle resolver (`atlas_core::web_dist`) and an opt-in Wry host on Windows and
+macOS that serves the bundle over one custom scheme; it is not wired into the
+default packaged application and has no Linux WebView host yet. Using the same
+bundle is the intended way to preserve UI behavior, not evidence of 100%
 parity until packaged platform behavior and interactions are measured. The
-existing egui application remains the fallback.
+existing egui application remains the running fallback.
 
-`desktop_ipc_contract` is a provisional, bounded Rust-only envelope with
-placeholder capability, preferences, begin-login and session-status requests;
-every operation returns unsupported. Login and session placeholders carry no
-credentials or token. It performs no origin or frame validation and is not
-connected to a WebView or backend. The pinned frontend uses its existing web
-authentication flow and does not implement this IPC contract; integration
-requires a jointly versioned frontend change, strict origin/CSP and
-authorization. The placeholders do not constitute a working login round trip.
-`IntegrationReadiness::CURRENT` in that module keeps both `web_dist_mounted`
-and `live_login_ipc` false and must stay that way until the pinned frontend
-and host are wired and exercised end to end.
+`desktop_ipc_contract` protocol v2 defines typed capability, login, OTP,
+session-status and logout requests plus a bounded response projection with an
+allowlisted error vocabulary. No response carries a token, and request Debug
+output redacts the password. `atlas-webview-host` adds a stateful Rust bridge
+that calls the existing API login endpoint, persists only a successful session
+in the OS vault, exposes anonymous/authenticated state and clears both on
+logout. Unit tests use a local mock HTTP server and an in-memory vault; the
+Linux OS-vault fixture additionally exercises snapshot-key storage through the
+real Secret Service. The Wry host serves local assets and injects a typed
+`window.atlasDesktop` fetch bridge, but it is an opt-in Windows/macOS binary,
+not the default shell, and the pinned frontend does not call that bridge yet.
+No real WebView login round trip, origin/CSP enforcement inside each engine,
+or packaged platform behavior has been exercised end to end.
+`IntegrationReadiness::CURRENT` keeps both `web_dist_mounted` and
+`live_login_ipc` false until that happens.
 
 ## Storage threat model and encryption boundary
 
@@ -95,9 +102,9 @@ choosing it. Define key rotation, recovery when the vault is unavailable,
 account/server isolation, integrity verification and restore to a new device.
 Do not silently fall back to plaintext, a hardcoded key, or an in-memory vault.
 Encrypted backups need explicit user-controlled recovery material; credentials
-and OS-vault entries remain excluded. Only the isolated envelope primitive
-below exists: key management, rotation, recovery, full-store encryption and
-application wiring remain unimplemented.
+and OS-vault entries remain excluded. The isolated envelope and a narrow
+OS-vault snapshot-key slot exist below; rotation, recovery, full-store
+encryption and application wiring remain unimplemented.
 
 `encrypted_snapshot` seals only the already allowlisted display-preferences
 snapshot bytes in a bounded, versioned XChaCha20-Poly1305 envelope. The header
@@ -107,11 +114,17 @@ zeroized on drop. A Linux/macOS helper can exclusively create the fixed-name
 `atlas-preferences.atlasenc` file with mode 0600 beside an already-open 0700
 directory; it uses `openat(O_EXCL|O_NOFOLLOW)`, rejects existing paths and on
 macOS rejects extended ACLs. Windows still returns `Unsupported`; no Windows
-ACL enforcement exists. The helper is not wired to the app, `LocalStore`, the
-OS vault, key creation/wrapping, a backup lifecycle or restore. Calling
-`SnapshotKey::from_bytes` in production would bypass key management and must
-not be used as a vault substitute. The generic plaintext store and unencrypted
-preferences export/importer are unchanged.
+ACL enforcement exists. `vault::load_or_create_snapshot_key` now creates a
+random 32-byte key and stores its hex form under a hashed slot label in the OS
+credential vault; it returns an opaque, zeroizing `SnapshotKey`, verifies the
+write by reading it back, and has a matching remove operation. It has
+in-memory unit tests and an isolated Linux Secret Service fixture. Concurrent
+first creation of the same slot is not atomic and must be quiesced by the
+caller. The helper is not wired to the app, `LocalStore`, rotation, recovery,
+account/server key isolation, a backup lifecycle or restore.
+`SnapshotKey::from_bytes` remains a low-level/test constructor and must not be
+used as a production key-management substitute. The generic plaintext store
+and unencrypted preferences export/importer are unchanged.
 
 `encrypted_store_boundary` defines an opaque future vault-key interface and an
 unsupported backend that fails without opening files or requesting keys. It is

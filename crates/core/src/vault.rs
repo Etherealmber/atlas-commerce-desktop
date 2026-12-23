@@ -11,8 +11,10 @@ compile_error!("Atlas desktop v1 vault requires Windows, macOS, or Linux");
 
 use sha2::{Digest, Sha256};
 use url::Url;
+use zeroize::Zeroize;
 
 use crate::SessionRecord;
+use crate::encrypted_snapshot::SnapshotKey;
 
 const SERVICE: &str = "com.etherealmber.AtlasCommerceDesktop.v1";
 
@@ -103,6 +105,53 @@ fn session_key(server: &str, username: &str) -> String {
     format!("session-{}", digest(&[server, username]))
 }
 
+fn snapshot_key_slot(slot: &str) -> Result<String, VaultError> {
+    let slot = slot.trim();
+    if slot.is_empty() || slot.len() > 512 || slot.chars().any(char::is_control) {
+        return Err(VaultError::Invalid);
+    }
+    Ok(format!("snapshot-key-{}", digest(&[slot])))
+}
+
+fn decode_snapshot_key(encoded: &str) -> Result<SnapshotKey, VaultError> {
+    if encoded.len() != 64 || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(VaultError::Invalid);
+    }
+    let mut bytes: [u8; 32] = hex::decode(encoded)
+        .map_err(|_| VaultError::Invalid)?
+        .try_into()
+        .map_err(|_| VaultError::Invalid)?;
+    let key = SnapshotKey::from_bytes(bytes);
+    bytes.zeroize();
+    Ok(key)
+}
+
+fn load_or_create_snapshot_key_from(
+    store: &impl Store,
+    slot: &str,
+) -> Result<SnapshotKey, VaultError> {
+    let name = snapshot_key_slot(slot)?;
+    if let Some(encoded) = store.get(&name)? {
+        return decode_snapshot_key(&encoded);
+    }
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| VaultError::Unavailable)?;
+    let key = SnapshotKey::from_bytes(bytes);
+    let encoded = zeroize::Zeroizing::new(hex::encode(bytes));
+    bytes.zeroize();
+    store.put(&name, &encoded)?;
+    // Detect a lost overwrite/lost write rather than silently continuing with
+    // a key different from the one that was persisted.
+    if store.get(&name)?.as_deref() != Some(encoded.as_str()) {
+        return Err(VaultError::Invalid);
+    }
+    Ok(key)
+}
+
+fn remove_snapshot_key_from(store: &impl Store, slot: &str) -> Result<(), VaultError> {
+    store.delete(&snapshot_key_slot(slot)?)
+}
+
 fn store_session(store: &impl Store, session: &SessionRecord) -> Result<(), VaultError> {
     let server = canonical_origin(&session.server_url)?;
     let username = account(&session.username)?;
@@ -170,6 +219,28 @@ pub fn load(server: &str) -> Result<Option<SessionRecord>, VaultError> {
 /// The scope is invalid or the OS vault is unavailable.
 pub fn remove(session: &SessionRecord) -> Result<(), VaultError> {
     remove_session(&SystemStore, session)
+}
+
+/// Load the snapshot key for a non-secret scope label from the OS vault, or
+/// create and store a fresh 32-byte key there. The key never goes to a file,
+/// log, IPC response or the generic `LocalStore`. The OS vault remains the
+/// only persistence layer. Concurrent first creation is not transactionally
+/// atomic; the read-back check rejects a lost write but two processes racing
+/// on a brand-new slot can still disagree and must be quiesced by the caller.
+///
+/// # Errors
+/// The label is invalid, the OS vault is unavailable, or stored material is
+/// malformed or did not persist exactly.
+pub fn load_or_create_snapshot_key(slot: &str) -> Result<SnapshotKey, VaultError> {
+    load_or_create_snapshot_key_from(&SystemStore, slot)
+}
+
+/// Delete one snapshot key slot from the OS vault without touching other slots.
+///
+/// # Errors
+/// The label is invalid or the OS vault is unavailable.
+pub fn remove_snapshot_key(slot: &str) -> Result<(), VaultError> {
+    remove_snapshot_key_from(&SystemStore, slot)
 }
 
 #[cfg(test)]
@@ -313,5 +384,54 @@ mod tests {
             restore_session(&store, "https://a.example").err(),
             Some(VaultError::Invalid)
         );
+    }
+
+    #[test]
+    fn snapshot_key_is_created_once_reloaded_and_removed() {
+        let store = MemoryStore::default();
+        let first = load_or_create_snapshot_key_from(&store, "preferences-test").unwrap();
+        let sealed =
+            crate::encrypted_snapshot::seal_preferences_snapshot(&first, b"fixture").unwrap();
+        let second = load_or_create_snapshot_key_from(&store, "preferences-test").unwrap();
+        assert_eq!(
+            crate::encrypted_snapshot::open_preferences_snapshot(&second, sealed.as_bytes())
+                .unwrap(),
+            b"fixture"
+        );
+        let other = load_or_create_snapshot_key_from(&store, "preferences-other").unwrap();
+        assert_eq!(
+            crate::encrypted_snapshot::open_preferences_snapshot(&other, sealed.as_bytes()),
+            Err(crate::encrypted_snapshot::SnapshotEnvelopeError::Authentication)
+        );
+        remove_snapshot_key_from(&store, "preferences-test").unwrap();
+        let replacement = load_or_create_snapshot_key_from(&store, "preferences-test").unwrap();
+        assert_eq!(
+            crate::encrypted_snapshot::open_preferences_snapshot(&replacement, sealed.as_bytes()),
+            Err(crate::encrypted_snapshot::SnapshotEnvelopeError::Authentication)
+        );
+        assert!(
+            store
+                .0
+                .borrow()
+                .keys()
+                .all(|key| !key.contains("preferences"))
+        );
+    }
+
+    #[test]
+    fn snapshot_key_rejects_malformed_stored_material_and_bad_labels() {
+        let store = MemoryStore::default();
+        let name = snapshot_key_slot("preferences-test").unwrap();
+        store.put(&name, "not-a-key").unwrap();
+        assert!(matches!(
+            load_or_create_snapshot_key_from(&store, "preferences-test"),
+            Err(VaultError::Invalid)
+        ));
+        for slot in ["", "   ", "line\nbreak"] {
+            assert!(matches!(
+                load_or_create_snapshot_key_from(&MemoryStore::default(), slot),
+                Err(VaultError::Invalid)
+            ));
+        }
     }
 }

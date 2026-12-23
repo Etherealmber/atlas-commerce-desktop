@@ -51,6 +51,34 @@ fn main() {
             assert_eq!(restore_mode(&path, server), RestoreMode::Blocked);
             assert!(vault::load(server).unwrap().is_none());
         }
+        "snapshot-create" => {
+            let path = std::env::var_os("ATLAS_VAULT_SNAPSHOT_FILE").unwrap();
+            let key = vault::load_or_create_snapshot_key("ci-contract-slot").unwrap();
+            let sealed = atlas_core::encrypted_snapshot::seal_preferences_snapshot(
+                &key,
+                b"fictional display preferences snapshot",
+            )
+            .unwrap();
+            std::fs::write(path, sealed.as_bytes()).unwrap();
+        }
+        "snapshot-load" => {
+            let path = std::env::var_os("ATLAS_VAULT_SNAPSHOT_FILE").unwrap();
+            let key = vault::load_or_create_snapshot_key("ci-contract-slot").unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            let opened =
+                atlas_core::encrypted_snapshot::open_preferences_snapshot(&key, &bytes).unwrap();
+            assert_eq!(opened, b"fictional display preferences snapshot");
+        }
+        "snapshot-remove" => {
+            let path = std::env::var_os("ATLAS_VAULT_SNAPSHOT_FILE").unwrap();
+            let sealed = std::fs::read(path).unwrap();
+            vault::remove_snapshot_key("ci-contract-slot").unwrap();
+            let replacement = vault::load_or_create_snapshot_key("ci-contract-slot").unwrap();
+            assert!(
+                atlas_core::encrypted_snapshot::open_preferences_snapshot(&replacement, &sealed)
+                    .is_err()
+            );
+        }
         _ => panic!("unknown fixture operation"),
     }
 }

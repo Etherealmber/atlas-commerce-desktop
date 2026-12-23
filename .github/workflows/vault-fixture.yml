@@ -33,6 +33,7 @@ jobs:
           export XDG_DATA_HOME="$HOME/data"
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/atlas-vault-runtime"
           export ATLAS_VAULT_AUTHORITY="$HOME/authority.json"
+          export ATLAS_VAULT_SNAPSHOT_FILE="$HOME/snapshot.atlasenc"
           dbus-run-session -- bash -euo pipefail -c '
             printf "%s\\n" "fictional-ci-keyring-password" | gnome-keyring-daemon --unlock --components=secrets > /dev/null
             target/debug/examples/vault_fixture save
@@ -41,4 +42,7 @@ jobs:
             target/debug/examples/vault_fixture worker-save
             target/debug/examples/vault_fixture worker-load
             target/debug/examples/vault_fixture worker-remove
+            target/debug/examples/vault_fixture snapshot-create
+            target/debug/examples/vault_fixture snapshot-load
+            target/debug/examples/vault_fixture snapshot-remove
           '
