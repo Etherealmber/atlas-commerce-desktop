@@ -170,7 +170,7 @@ const DESKTOP_CHROME_SCRIPT: &str = r##"
   const nativePush = history.pushState.bind(history);
   const tabs = [];
   let active = 0;
-  let bar, tabList, overflowMenu, profileMenu, settingsPanel, settingsTimer, renderQueued = false;
+  let bar, tabList, overflowMenu, profileMenu, overflowTrigger, profileTrigger, settingsPanel, settingsTimer, renderQueued = false;
   const onLoginRoute = () => location.pathname === "/login" || location.pathname === "/register" || location.pathname.startsWith("/auth/");
   const navigate = (path) => {
     if (path === route()) return;
@@ -190,32 +190,56 @@ const DESKTOP_CHROME_SCRIPT: &str = r##"
   window.addEventListener("popstate", syncRoute);
   window.addEventListener("atlas-profile-changed", () => { renderProfile(); ensureSettingsPanel(); });
 
-  const button = (label, title, onClick, className) => {
+  const ICON_PATHS = {
+    close: '<path d="M6 6l12 12M18 6 6 18"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    home: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5z"/>',
+    settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+    refresh: '<path d="M20 11a8 8 0 1 0 1 5"/><path d="M20 4v7h-7"/>',
+    more: '<circle cx="5" cy="12" r="1.25" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.25" fill="currentColor" stroke="none"/>',
+    logout: '<path d="M10 17l5-5-5-5M15 12H3"/><path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4"/>',
+  };
+  const iconSvg = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICON_PATHS[name] || ""}</svg>`;
+  const button = (label, title, onClick, className, iconName) => {
     const element = document.createElement("button");
     element.type = "button";
     element.textContent = label;
+    if (iconName) element.insertAdjacentHTML("afterbegin", iconSvg(iconName));
     element.title = title;
     element.setAttribute("aria-label", title);
     if (className) element.className = className;
     element.addEventListener("click", onClick);
     return element;
   };
-  const closeMenus = () => { overflowMenu?.classList.remove("open"); profileMenu?.classList.remove("open"); };
+  const closeMenus = () => {
+    overflowMenu?.classList.remove("open");
+    profileMenu?.classList.remove("open");
+    overflowTrigger?.setAttribute("aria-expanded", "false");
+    profileTrigger?.setAttribute("aria-expanded", "false");
+  };
 
   function renderProfile() {
     if (!bar) return;
-    const name = localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "Compte";
-    const role = localStorage.getItem("stock_role") || "";
+    const name = String(localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "Compte").trim() || "Compte";
+    const role = String(localStorage.getItem("stock_role") || "").trim();
+    const initials = name.split(/\s+/).slice(0, 2).map((part) => part.slice(0, 1)).join("").toUpperCase() || "A";
     const chip = bar.querySelector("#atlas-desktop-profile-chip");
-    if (chip) chip.textContent = String(name).slice(0, 22);
+    if (chip) chip.textContent = name.slice(0, 22);
+    const avatar = bar.querySelector("#atlas-desktop-profile-avatar");
+    if (avatar) avatar.textContent = initials;
     const who = profileMenu?.querySelector("#atlas-desktop-profile-name");
-    if (who) who.textContent = String(name) + (role ? " · " + role : "");
+    if (who) who.textContent = name;
+    const whoRole = profileMenu?.querySelector("#atlas-desktop-profile-role");
+    if (whoRole) whoRole.textContent = role || "Session locale";
+    const menuAvatar = profileMenu?.querySelector("#atlas-desktop-profile-avatar-menu");
+    if (menuAvatar) menuAvatar.textContent = initials;
   }
 
   function renderChrome() {
     if (!bar) return;
     bar.hidden = onLoginRoute();
-    document.body.style.paddingTop = bar.hidden ? "" : "36px";
+    document.documentElement.style.setProperty("--atlas-desktop-chrome-height", bar.hidden ? "0px" : "40px");
+    document.body.style.paddingTop = bar.hidden ? "" : "var(--atlas-desktop-chrome-height)";
     if (bar.hidden) return;
     if (!tabs.length) tabs.push({ path: route(), title: tabRouteTitle(route()) });
     tabList.replaceChildren();
@@ -237,7 +261,7 @@ const DESKTOP_CHROME_SCRIPT: &str = r##"
       });
       item.appendChild(label);
       if (tabs.length > 1) {
-        const close = button("×", "Fermer l’onglet", (event) => {
+        const close = button("", "Fermer l’onglet", (event) => {
           event.stopPropagation();
           const closingActive = index === active;
           tabs.splice(index, 1);
@@ -245,7 +269,7 @@ const DESKTOP_CHROME_SCRIPT: &str = r##"
           if (active >= tabs.length) active = tabs.length - 1;
           if (closingActive) navigate(tabs[active].path);
           renderChrome();
-        }, "atlas-desktop-tab-close");
+        }, "atlas-desktop-tab-close", "close");
         item.appendChild(close);
       }
       tabList.appendChild(item);
@@ -256,30 +280,46 @@ const DESKTOP_CHROME_SCRIPT: &str = r##"
   function buildChrome() {
     const style = document.createElement("style");
     style.textContent = `
-      #atlas-desktop-tabs { position: fixed; top: 0; left: 0; right: 0; height: 36px; z-index: 2147483000; display: flex; align-items: stretch; gap: 0; padding: 0 8px; background: #18181b; color: #e4e4e7; border-bottom: 1px solid #3f3f46; font: 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; box-shadow: 0 2px 10px rgba(0,0,0,.24); }
+      html body .ac-topbar { top: var(--atlas-desktop-chrome-height, 0px) !important; }
+      #atlas-desktop-tabs { position: fixed; top: 0; left: 0; right: 0; height: var(--atlas-desktop-chrome-height, 40px); z-index: 2147483000; display: flex; align-items: center; gap: 0; padding: 0 10px; background: var(--ac-paper, #ffffff); color: var(--ac-ink, #0f172a); border-bottom: 1px solid var(--ac-line, #e8eaef); font: 500 13px/1.2 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); box-shadow: none; }
       #atlas-desktop-tabs[hidden] { display: none; }
-      #atlas-desktop-tab-list { display: flex; align-items: stretch; gap: 3px; min-width: 0; flex: 1; overflow: hidden; }
-      .atlas-desktop-tab { display: flex; align-items: center; min-width: 84px; max-width: 220px; margin-top: 5px; border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0; background: transparent; color: #a1a1aa; }
-      .atlas-desktop-tab.active { background: #27272a; color: #fafafa; border-color: #3f3f46; }
+      #atlas-desktop-tab-list { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; height: 100%; overflow: hidden; }
+      .atlas-desktop-tab { display: flex; align-items: center; flex: 0 1 auto; height: 32px; min-width: 88px; max-width: 220px; margin-top: 4px; border: 1px solid transparent; border-radius: var(--atlas-radius, 4px) var(--atlas-radius, 4px) 0 0; background: transparent; color: var(--ac-muted, #64748b); }
+      .atlas-desktop-tab:hover { background: var(--ac-nav-hover, #f1f5f9); color: var(--ac-ink, #0f172a); }
+      .atlas-desktop-tab.active { background: var(--ac-bg, #f4f5f7); color: var(--ac-ink, #0f172a); border-color: var(--ac-line, #e8eaef); box-shadow: inset 0 -2px 0 var(--ac-primary, #0a0a0a); font-weight: 650; }
       .atlas-desktop-tab-label { flex: 1; min-width: 0; padding: 0 9px; height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: transparent; color: inherit; border: 0; font: inherit; cursor: pointer; text-align: left; }
-      .atlas-desktop-tab-close { width: 22px; height: 22px; margin-right: 3px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; font-size: 15px; line-height: 1; }
-      .atlas-desktop-tab-close:hover, .atlas-desktop-chrome-action:hover { background: rgba(255,255,255,.12); }
-      .atlas-desktop-chrome-action { height: 28px; min-width: 28px; margin: 4px 2px 4px 0; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: #d4d4d8; cursor: pointer; font: 600 13px/1 system-ui, sans-serif; }
-      .atlas-desktop-chrome-menu { position: fixed; top: 35px; right: 8px; z-index: 2147483001; display: none; min-width: 210px; padding: 6px; border: 1px solid #3f3f46; border-radius: 10px; background: #1f1f23; color: #f4f4f5; box-shadow: 0 16px 40px rgba(0,0,0,.35); font: 13px/1.35 system-ui, sans-serif; }
+      .atlas-desktop-tab-close { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 24px; height: 24px; margin-right: 4px; padding: 0; border: 0; border-radius: var(--atlas-radius, 4px); background: transparent; color: var(--ac-muted, #64748b); cursor: pointer; }
+      .atlas-desktop-tab-close:hover { background: var(--ac-nav-hover, #f1f5f9); color: var(--ac-ink, #0f172a); }
+      .atlas-desktop-tab-close svg { width: 13px; height: 13px; }
+      .atlas-desktop-chrome-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; height: 100%; margin-left: 8px; padding-left: 8px; border-left: 1px solid var(--ac-line, #e8eaef); }
+      .atlas-desktop-chrome-action { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; min-width: 28px; padding: 0 6px; border: 1px solid transparent; border-radius: var(--atlas-radius, 4px); background: transparent; color: var(--ac-muted, #64748b); cursor: pointer; font: 600 12px/1 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); white-space: nowrap; }
+      .atlas-desktop-chrome-action svg { width: 15px; height: 15px; flex: 0 0 auto; }
+      .atlas-desktop-chrome-action:hover, .atlas-desktop-chrome-action[aria-expanded="true"] { background: var(--ac-nav-hover, #f1f5f9); color: var(--ac-ink, #0f172a); }
+      .atlas-desktop-tab-label:focus-visible, .atlas-desktop-tab-close:focus-visible, .atlas-desktop-chrome-action:focus-visible, .atlas-desktop-chrome-menu button:focus-visible { outline: 2px solid var(--ac-ring, rgba(37, 99, 235, .35)); outline-offset: -2px; }
+      .atlas-desktop-avatar { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 20px; height: 20px; border-radius: 999px; background: var(--ac-nav-hover, #f1f5f9); color: var(--ac-ink, #0f172a); font: 700 10px/1 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); letter-spacing: 0; }
+      .atlas-desktop-avatar--lg { width: 30px; height: 30px; font-size: 11px; }
+      .atlas-desktop-profile-label { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .atlas-desktop-chrome-menu { position: fixed; top: calc(var(--atlas-desktop-chrome-height, 40px) + 4px); right: 10px; z-index: 2147483001; display: none; min-width: 224px; padding: 6px; border: 1px solid var(--ac-line, #e8eaef); border-radius: var(--atlas-radius-lg, 8px); background: var(--ac-paper, #ffffff); color: var(--ac-ink, #0f172a); box-shadow: var(--ac-shadow, 0 1px 2px rgba(15, 23, 42, .04)); font: 13px/1.35 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); }
       .atlas-desktop-chrome-menu.open { display: block; }
-      .atlas-desktop-chrome-menu button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; color: inherit; text-align: left; cursor: pointer; font: inherit; }
-      .atlas-desktop-chrome-menu button:hover { background: rgba(255,255,255,.09); }
-      #atlas-desktop-profile-menu { right: 52px; }
-      #atlas-desktop-profile-name { padding: 7px 10px 8px; color: #a1a1aa; overflow-wrap: anywhere; }
-      #atlas-desktop-settings { color: inherit; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); border-radius: 14px; padding: 18px 20px; margin: 20px 0; font: 14px/1.5 system-ui, sans-serif; }
-      #atlas-desktop-settings h3 { margin: 0 0 4px; font-size: 17px; }
-      #atlas-desktop-settings .atlas-desktop-settings-row { display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 10px 0; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+      .atlas-desktop-chrome-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 8px; border: 0; border-radius: var(--atlas-radius, 4px); background: transparent; color: var(--ac-ink, #0f172a); text-align: left; cursor: pointer; font: 500 13px/1.35 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); }
+      .atlas-desktop-chrome-menu button:hover { background: var(--ac-nav-hover, #f1f5f9); }
+      .atlas-desktop-chrome-menu button svg { width: 15px; height: 15px; flex: 0 0 auto; color: var(--ac-muted, #64748b); }
+      .atlas-desktop-chrome-divider { height: 1px; margin: 5px 4px; background: var(--ac-line, #e8eaef); }
+      #atlas-desktop-profile-menu { right: 10px; }
+      #atlas-desktop-profile-header { display: flex; align-items: center; gap: 9px; padding: 7px 8px 9px; margin-bottom: 4px; border-bottom: 1px solid var(--ac-line, #e8eaef); }
+      #atlas-desktop-profile-identity { min-width: 0; }
+      #atlas-desktop-profile-name { color: var(--ac-ink, #0f172a); font-weight: 650; overflow-wrap: anywhere; }
+      #atlas-desktop-profile-role { margin-top: 1px; color: var(--ac-muted, #64748b); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+      #atlas-desktop-settings { color: var(--ac-ink, #0f172a); background: var(--ac-paper, #ffffff); border: 1px solid var(--ac-line, #e8eaef); border-radius: var(--atlas-radius-lg, 8px); padding: 18px 20px; margin: 20px 0; font: 13px/1.5 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); box-shadow: var(--ac-shadow, 0 1px 2px rgba(15, 23, 42, .04)); }
+      #atlas-desktop-settings h3 { margin: 0 0 4px; font-size: 16px; font-weight: 650; color: var(--ac-ink, #0f172a); }
+      #atlas-desktop-settings .atlas-desktop-settings-row { display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 10px 0; border-top: 1px solid var(--ac-line, #e8eaef); }
       #atlas-desktop-settings label.atlas-desktop-settings-toggle { display: flex; align-items: flex-start; gap: 9px; width: 100%; cursor: pointer; }
-      #atlas-desktop-settings input[type="checkbox"] { margin-top: 3px; }
+      #atlas-desktop-settings input[type="checkbox"] { margin-top: 3px; accent-color: var(--ac-primary, #0a0a0a); }
       #atlas-desktop-settings .atlas-desktop-settings-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-      #atlas-desktop-settings .atlas-desktop-settings-actions button { padding: 7px 12px; border: 1px solid color-mix(in srgb, currentColor 28%, transparent); border-radius: 999px; background: color-mix(in srgb, currentColor 5%, transparent); color: inherit; cursor: pointer; font: 600 12px/1.2 system-ui, sans-serif; }
+      #atlas-desktop-settings .atlas-desktop-settings-actions button { min-height: 32px; padding: 7px 12px; border: 1px solid var(--ac-line, #e8eaef); border-radius: 999px; background: var(--ac-paper, #ffffff); color: var(--ac-ink, #0f172a); cursor: pointer; font: 600 12px/1.2 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); }
+      #atlas-desktop-settings .atlas-desktop-settings-actions button:hover { background: var(--ac-nav-hover, #f1f5f9); }
       #atlas-desktop-settings button:disabled { opacity: .5; cursor: default; }
-      #atlas-desktop-settings .atlas-desktop-settings-status { min-height: 21px; margin: 4px 0 2px; opacity: .8; }
+      #atlas-desktop-settings .atlas-desktop-settings-status { min-height: 21px; margin: 4px 0 2px; color: var(--ac-muted, #64748b); }
     `;
     document.head.appendChild(style);
     bar = document.createElement("div");
@@ -291,38 +331,96 @@ const DESKTOP_CHROME_SCRIPT: &str = r##"
     tabList.setAttribute("role", "tablist");
     tabList.setAttribute("aria-label", "Onglets ouverts");
     bar.appendChild(tabList);
-    bar.appendChild(button("+", "Nouvel onglet", () => {
+    const actionList = document.createElement("div");
+    actionList.className = "atlas-desktop-chrome-actions";
+    actionList.setAttribute("role", "toolbar");
+    actionList.setAttribute("aria-label", "Actions rapides du bureau");
+    actionList.appendChild(button("", "Nouvel onglet", () => {
       tabs.push({ path: "/", title: tabRouteTitle("/") });
       active = tabs.length - 1;
       closeMenus();
       navigate("/");
       renderChrome();
-    }, "atlas-desktop-chrome-action"));
-    bar.appendChild(button("⌂", "Accueil", () => navigate("/"), "atlas-desktop-chrome-action"));
-    bar.appendChild(button("⚙", "Réglages", () => navigate("/settings"), "atlas-desktop-chrome-action"));
-    bar.appendChild(button("↻", "Recharger", () => location.reload(), "atlas-desktop-chrome-action"));
-    bar.appendChild(button("⋯", "Actions rapides", (event) => { event.stopPropagation(); const was = overflowMenu.classList.contains("open"); closeMenus(); if (!was) overflowMenu.classList.add("open"); }, "atlas-desktop-chrome-action"));
-    bar.appendChild(button("∙ Compte", "Compte et session", (event) => { event.stopPropagation(); const was = profileMenu.classList.contains("open"); closeMenus(); if (!was) profileMenu.classList.add("open"); }, "atlas-desktop-chrome-action"));
-    const chip = bar.lastChild;
+    }, "atlas-desktop-chrome-action", "plus"));
+    actionList.appendChild(button("", "Accueil", () => navigate("/"), "atlas-desktop-chrome-action", "home"));
+    actionList.appendChild(button("", "Réglages", () => navigate("/settings"), "atlas-desktop-chrome-action", "settings"));
+    actionList.appendChild(button("", "Recharger", () => location.reload(), "atlas-desktop-chrome-action", "refresh"));
+    overflowTrigger = button("", "Actions rapides", (event) => {
+      event.stopPropagation();
+      const wasOpen = overflowMenu.classList.contains("open");
+      closeMenus();
+      if (!wasOpen) {
+        overflowMenu.classList.add("open");
+        overflowTrigger.setAttribute("aria-expanded", "true");
+      }
+    }, "atlas-desktop-chrome-action", "more");
+    overflowTrigger.setAttribute("aria-haspopup", "menu");
+    overflowTrigger.setAttribute("aria-expanded", "false");
+    overflowTrigger.setAttribute("aria-controls", "atlas-desktop-overflow-menu");
+    actionList.appendChild(overflowTrigger);
+    profileTrigger = button("", "Compte et session", (event) => {
+      event.stopPropagation();
+      const wasOpen = profileMenu.classList.contains("open");
+      closeMenus();
+      if (!wasOpen) {
+        profileMenu.classList.add("open");
+        profileTrigger.setAttribute("aria-expanded", "true");
+      }
+    }, "atlas-desktop-chrome-action atlas-desktop-profile-trigger");
+    profileTrigger.setAttribute("aria-haspopup", "menu");
+    profileTrigger.setAttribute("aria-expanded", "false");
+    profileTrigger.setAttribute("aria-controls", "atlas-desktop-profile-menu");
+    const avatar = document.createElement("span");
+    avatar.id = "atlas-desktop-profile-avatar";
+    avatar.className = "atlas-desktop-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    const chip = document.createElement("span");
     chip.id = "atlas-desktop-profile-chip";
+    chip.className = "atlas-desktop-profile-label";
+    profileTrigger.append(avatar, chip);
+    actionList.appendChild(profileTrigger);
+    bar.appendChild(actionList);
     document.body.appendChild(bar);
 
     overflowMenu = document.createElement("div");
     overflowMenu.id = "atlas-desktop-overflow-menu";
     overflowMenu.className = "atlas-desktop-chrome-menu";
-    overflowMenu.appendChild(button("Nouvel onglet au tableau de bord", "Nouvel onglet", () => { tabs.push({ path: "/", title: "Tableau de bord" }); active = tabs.length - 1; closeMenus(); navigate("/"); renderChrome(); }));
-    overflowMenu.appendChild(button("Réinitialiser les onglets", "Réinitialiser les onglets", () => { tabs.splice(0, tabs.length, { path: route(), title: tabRouteTitle(route()) }); active = 0; closeMenus(); renderChrome(); }));
-    overflowMenu.appendChild(button("Paramètres du bureau", "Paramètres du bureau", () => { closeMenus(); navigate("/settings"); }));
-    overflowMenu.appendChild(button("Recharger la fenêtre", "Recharger", () => location.reload()));
+    overflowMenu.setAttribute("role", "menu");
+    overflowMenu.setAttribute("aria-label", "Actions rapides");
+    overflowMenu.appendChild(button("Nouvel onglet au tableau de bord", "Nouvel onglet", () => { tabs.push({ path: "/", title: "Tableau de bord" }); active = tabs.length - 1; closeMenus(); navigate("/"); renderChrome(); }, "atlas-desktop-menu-item", "plus"));
+    overflowMenu.appendChild(button("Réinitialiser les onglets", "Réinitialiser les onglets", () => { tabs.splice(0, tabs.length, { path: route(), title: tabRouteTitle(route()) }); active = 0; closeMenus(); renderChrome(); }, "atlas-desktop-menu-item", "refresh"));
+    overflowMenu.appendChild(button("Paramètres du bureau", "Paramètres du bureau", () => { closeMenus(); navigate("/settings"); }, "atlas-desktop-menu-item", "settings"));
+    const overflowDivider = document.createElement("div");
+    overflowDivider.className = "atlas-desktop-chrome-divider";
+    overflowMenu.appendChild(overflowDivider);
+    overflowMenu.appendChild(button("Recharger la fenêtre", "Recharger", () => location.reload(), "atlas-desktop-menu-item", "refresh"));
+    overflowMenu.querySelectorAll("button").forEach((item) => item.setAttribute("role", "menuitem"));
     document.body.appendChild(overflowMenu);
 
     profileMenu = document.createElement("div");
     profileMenu.id = "atlas-desktop-profile-menu";
     profileMenu.className = "atlas-desktop-chrome-menu";
+    profileMenu.setAttribute("role", "menu");
+    profileMenu.setAttribute("aria-label", "Compte et session");
+    const profileHeader = document.createElement("div");
+    profileHeader.id = "atlas-desktop-profile-header";
+    const menuAvatar = document.createElement("span");
+    menuAvatar.id = "atlas-desktop-profile-avatar-menu";
+    menuAvatar.className = "atlas-desktop-avatar atlas-desktop-avatar--lg";
+    menuAvatar.setAttribute("aria-hidden", "true");
+    const identity = document.createElement("div");
+    identity.id = "atlas-desktop-profile-identity";
     const name = document.createElement("div");
     name.id = "atlas-desktop-profile-name";
-    profileMenu.appendChild(name);
-    profileMenu.appendChild(button("Ouvrir les réglages", "Ouvrir les réglages", () => { closeMenus(); navigate("/settings"); }));
+    const role = document.createElement("div");
+    role.id = "atlas-desktop-profile-role";
+    identity.append(name, role);
+    profileHeader.append(menuAvatar, identity);
+    profileMenu.appendChild(profileHeader);
+    profileMenu.appendChild(button("Ouvrir les réglages", "Ouvrir les réglages", () => { closeMenus(); navigate("/settings"); }, "atlas-desktop-menu-item", "settings"));
+    const profileDivider = document.createElement("div");
+    profileDivider.className = "atlas-desktop-chrome-divider";
+    profileMenu.appendChild(profileDivider);
     profileMenu.appendChild(button("Fermer la session", "Fermer la session", () => {
       closeMenus();
       const menuButton = document.querySelector(".ac-topbar-user-btn");
@@ -333,7 +431,8 @@ const DESKTOP_CHROME_SCRIPT: &str = r##"
         if (logout) logout.click();
         window.setTimeout(() => document.querySelector(".ac-confirm-ok")?.click(), 90);
       }, 90);
-    }));
+    }, "atlas-desktop-menu-item", "logout"));
+    profileMenu.querySelectorAll("button").forEach((item) => item.setAttribute("role", "menuitem"));
     document.body.appendChild(profileMenu);
     document.addEventListener("click", closeMenus);
     document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenus(); });
@@ -586,6 +685,31 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     document.querySelector(".atlas-desktop-tab:last-child .atlas-desktop-tab-close")?.click();
     await waitFor(() => document.querySelectorAll(".atlas-desktop-tab").length === 1, 2500, "desktop_close_tab");
     await waitFor(() => location.pathname + location.search === routeBeforeTabs, 4000, "desktop_tab_restore_route");
+    const rootEl = document.documentElement;
+    const previousTheme = rootEl.getAttribute("data-theme");
+    for (const expected of [
+      { name: "light", paper: "rgb(255, 255, 255)", ink: "rgb(15, 23, 42)", line: "rgb(232, 234, 239)" },
+      { name: "dark", paper: "rgb(24, 24, 27)", ink: "rgb(228, 228, 231)", line: "rgb(48, 48, 54)" },
+    ]) {
+      rootEl.setAttribute("data-theme", expected.name);
+      const barStyle = getComputedStyle(desktopTabs);
+      const menuStyle = getComputedStyle(document.querySelector("#atlas-desktop-overflow-menu"));
+      if (barStyle.backgroundColor !== expected.paper || barStyle.color !== expected.ink || barStyle.borderBottomColor !== expected.line) throw new Error("desktop_chrome_tokens_" + expected.name);
+      if (menuStyle.backgroundColor !== expected.paper || menuStyle.color !== expected.ink || menuStyle.borderTopColor !== expected.line) throw new Error("desktop_menu_tokens_" + expected.name);
+      if ((barStyle.backdropFilter && barStyle.backdropFilter !== "none") || (menuStyle.backdropFilter && menuStyle.backdropFilter !== "none")) throw new Error("desktop_chrome_glass_" + expected.name);
+    }
+    if (previousTheme === null) rootEl.removeAttribute("data-theme"); else rootEl.setAttribute("data-theme", previousTheme);
+    const overflowButton = desktopTabs.querySelector('button[aria-label="Actions rapides"]');
+    const profileButton = desktopTabs.querySelector('button[aria-label="Compte et session"]');
+    overflowButton?.click();
+    await waitFor(() => overflowButton?.getAttribute("aria-expanded") === "true" && getComputedStyle(document.querySelector("#atlas-desktop-overflow-menu")).display !== "none", 2500, "desktop_overflow_open");
+    document.body.click();
+    await waitFor(() => overflowButton?.getAttribute("aria-expanded") === "false", 2500, "desktop_overflow_close");
+    profileButton?.click();
+    await waitFor(() => profileButton?.getAttribute("aria-expanded") === "true" && getComputedStyle(document.querySelector("#atlas-desktop-profile-menu")).display !== "none", 2500, "desktop_profile_open");
+    if (!document.querySelector("#atlas-desktop-profile-name")?.textContent?.trim()) throw new Error("desktop_profile_identity_missing");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await waitFor(() => profileButton?.getAttribute("aria-expanded") === "false", 2500, "desktop_profile_close");
     const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
     if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
     const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
@@ -1216,6 +1340,13 @@ mod tests {
         assert!(DESKTOP_CHROME_SCRIPT.contains("checkForUpdate"));
         assert!(DESKTOP_CHROME_SCRIPT.contains("setAutostart"));
         assert!(DESKTOP_CHROME_SCRIPT.contains("Démarrer Atlas Commerce"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--ac-paper"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--ac-ink"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--ac-line"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--atlas-sans"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--atlas-radius"));
+        assert!(!DESKTOP_CHROME_SCRIPT.contains("backdrop-filter"));
+        assert!(!DESKTOP_CHROME_SCRIPT.contains("#18181b"));
         assert!(!DESKTOP_CHROME_SCRIPT.contains("setItem"));
         assert!(!DESKTOP_CHROME_SCRIPT.contains("stock_auth_token"));
     }
