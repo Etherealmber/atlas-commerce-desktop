@@ -94,6 +94,36 @@ now checks error-status forwarding, raw binary bytes via direct fetch, the
 binary/streaming guards via `apiRequest`, and a 33 MiB request rejected on
 both routes without reaching the mock server.
 
+The preload also mirrors proxy transport failures (and timeout/cancel errors)
+into `navigator.onLine` plus real `online`/`offline` events. That turns the
+existing OfflineBanner and the web's `isOnline()` gate (including its queued
+inventory operations) into working desktop offline indicators. A failed API
+call returns `desktop_proxy_unavailable`, the next successful API call restores
+online state, and the vault-backed session remains readable while offline.
+The real-frontend smoke exercises failure and recovery through both
+`apiRequest` and direct `/api/*`. The web frontend's local business cache and
+offline queue remain IndexedDB-based; Rust `LocalStore` is still not mounted
+into the Wry shell, so local SQLite business reads are not part of this proof.
+
+Desktop-owned chrome is injected by `DESKTOP_CHROME_SCRIPT`: a compact top tab
+strip with per-tab close, new-tab, home/settings/reload quick actions and
+profile/account menus, replacing neither the web routes nor the token-free
+session model. On `/settings` it adds an "Atlas Desktop" card backed by the
+closed `POST /__atlas/settings` endpoint. The card supports update check,
+silent install, auto-download, automatic silent updates, and login-item
+autostart. Host settings reuse `atlas_core::Settings` (including the new
+`update_auto_silent` opt-in), the signed/checksummed `fastframe-update`
+pipeline and `fastframe-autostart`; smoke mode uses a disposable settings file
+with network updates disabled, so tests exercise the state/toggles and never
+download or install anything.
+
+Windows installer test execution now goes through
+`scripts/windows-installer-engine.ps1`: a PowerShell process adapter with
+uniform silent Inno/MSI arguments, timeout and exit-code checks, and an
+interactive terminal progress animation. Packaging's real Inno upgrade and
+mixed MSI/Inno tests call it, and the engine self-test runs before them. The
+shipped native installers and the runtime updater helper are unchanged.
+
 The `--smoke-auth` integration test now drives the real rendered Login form:
 it fills the username/password fields, waits for the OTP form, fills the code,
 reaches the authenticated Shell, triggers the account-menu logout and confirms

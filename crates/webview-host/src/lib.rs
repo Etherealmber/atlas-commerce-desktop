@@ -45,6 +45,9 @@ pub fn bundled_web_dist_dir() -> Result<PathBuf, &'static str> {
 pub mod bridge;
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
+pub mod desktop_settings;
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod native;
 
 #[cfg(test)]

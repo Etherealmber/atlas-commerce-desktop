@@ -209,12 +209,28 @@ mod tests {
             let (mut socket, _) = listener.accept().unwrap();
             let mut bytes = Vec::new();
             let mut chunk = [0_u8; 4096];
-            while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+            let mut header_end = None;
+            let mut content_length = 0_usize;
+            loop {
                 let count = socket.read(&mut chunk).unwrap();
                 if count == 0 {
                     break;
                 }
                 bytes.extend_from_slice(&chunk[..count]);
+                if header_end.is_none()
+                    && let Some(position) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                {
+                    header_end = Some(position + 4);
+                    let headers = String::from_utf8_lossy(&bytes[..position]).to_ascii_lowercase();
+                    for line in headers.lines() {
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if header_end.is_some_and(|end| bytes.len() >= end + content_length) {
+                    break;
+                }
             }
             let headers = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

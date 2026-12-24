@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::bridge::{
     ApiProxyCall, ApiProxyDispatcher, ApiProxyReply, ApiProxyRequest, DesktopBridge, IpcDispatcher,
 };
+use crate::desktop_settings::{DesktopSettings, DesktopSettingsCommand};
 use atlas_core::desktop_ipc_contract::{Response, parse_request};
 use atlas_core::web_dist::{API_PROXY_PATH, IPC_PATH, WebBundle, WebBundleError};
 use tao::event::{Event, WindowEvent};
@@ -30,6 +31,45 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 (() => {
   const pending = new Map();
   let nextId = 1;
+  let desktopOnline = true;
+  const setDesktopOnline = (next) => {
+    if (desktopOnline === next) return;
+    desktopOnline = next;
+    try { window.dispatchEvent(new Event(next ? "online" : "offline")); } catch { /* */ }
+  };
+  try {
+    const navigatorProto = typeof Navigator !== "undefined" ? Navigator.prototype : null;
+    if (navigatorProto) Object.defineProperty(navigatorProto, "onLine", { configurable: true, get: () => desktopOnline });
+  } catch { /* older engines keep the native flag */ }
+  const nativeFetch = window.fetch.bind(window);
+  const isApiUrl = (input) => {
+    try {
+      const raw = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : "");
+      const url = new URL(raw, location.href);
+      return url.origin === location.origin && url.pathname.startsWith("/api/");
+    } catch { return false; }
+  };
+  window.fetch = async (input, init) => {
+    const apiCall = isApiUrl(input);
+    try {
+      const response = await nativeFetch(input, init);
+      if (apiCall) {
+        if (response.status === 502 || response.status === 504) {
+          try {
+            const payload = await response.clone().json();
+            const code = payload && payload.code;
+            setDesktopOnline(!(code === "desktop_proxy_unavailable" || code === "desktop_proxy_timeout"));
+          } catch { setDesktopOnline(true); }
+        } else {
+          setDesktopOnline(true);
+        }
+      }
+      return response;
+    } catch (error) {
+      if (apiCall) setDesktopOnline(false);
+      throw error;
+    }
+  };
   async function request(operation, fields) {
     const id = nextId++;
     const response = await fetch("/__atlas/ipc", {
@@ -39,22 +79,53 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
       body: JSON.stringify({ version: 2, id, operation, ...fields }),
     });
     if (!response.ok) throw new Error("desktop_ipc_unavailable");
-    return await response.json();
+    const result = await response.json();
+    if (result?.status === "error" && (result.error === "transport" || result.error === "timeout")) {
+      setDesktopOnline(false);
+    } else if (result?.status === "ok" && (operation === "login" || operation === "verify_otp")) {
+      setDesktopOnline(true);
+    }
+    return result;
   }
   async function apiRequest(input) {
-    const response = await fetch("/__atlas/api", {
+    let response;
+    try {
+      response = await fetch("/__atlas/api", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: String(input?.path || ""),
+          method: String(input?.method || "GET"),
+          headers: input?.headers || {},
+          body: typeof input?.body === "string" ? input.body : null,
+        }),
+        signal: input?.signal,
+      });
+    } catch (error) {
+      setDesktopOnline(false);
+      throw error;
+    }
+    if (!response.ok) throw new Error("desktop_api_unavailable");
+    const result = await response.json();
+    if (result && typeof result.status === "number") {
+      const code = result.body && result.body.code;
+      if ((result.status === 502 || result.status === 504) && (code === "desktop_proxy_unavailable" || code === "desktop_proxy_timeout")) {
+        setDesktopOnline(false);
+      } else if (result.status > 0) {
+        setDesktopOnline(true);
+      }
+    }
+    return result;
+  }
+  async function settingsCommand(command, fields) {
+    const response = await fetch("/__atlas/settings", {
       method: "POST",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        path: String(input?.path || ""),
-        method: String(input?.method || "GET"),
-        headers: input?.headers || {},
-        body: typeof input?.body === "string" ? input.body : null,
-      }),
-      signal: input?.signal,
+      body: JSON.stringify(Object.assign({ action: command }, fields || {})),
     });
-    if (!response.ok) throw new Error("desktop_api_unavailable");
+    if (!response.ok) throw new Error("desktop_settings_unavailable");
     return await response.json();
   }
   window.atlasDesktop = Object.freeze({
@@ -64,9 +135,314 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
     getSessionStatus: () => request("get_session_status", {}),
     logout: () => request("logout", {}),
     apiRequest,
+    getDesktopSettings: () => settingsCommand("get_state", {}),
+    checkForUpdate: () => settingsCommand("check_for_update", {}),
+    installUpdate: () => settingsCommand("install_update", {}),
+    setAutoDownload: (enabled) => settingsCommand("set_auto_download", { enabled: !!enabled }),
+    setAutoSilent: (enabled) => settingsCommand("set_auto_silent", { enabled: !!enabled }),
+    setAutostart: (enabled) => settingsCommand("set_autostart", { enabled: !!enabled }),
   });
 })();
 "#;
+
+/// Desktop-owned browser chrome layered over the bundled React document.
+/// It adds a tab strip, profile/quick-action controls and a local updater /
+/// autostart card inside the web Settings screen. All privileged operations
+/// go through the closed host command endpoint; nothing here reads or writes
+/// a session credential.
+const DESKTOP_CHROME_SCRIPT: &str = r##"
+(() => {
+  const tabRouteTitle = (path) => {
+    const p = String(path || "/").split("?")[0];
+    const exact = {
+      "/": "Tableau de bord", "/dashboard": "Tableau de bord", "/settings": "Réglages",
+      "/products": "Produits", "/stock": "Stock", "/inventory": "Inventaire",
+      "/sales": "Ventes", "/invoices": "Factures", "/clients": "Clients",
+      "/suppliers": "Fournisseurs", "/expenses": "Dépenses", "/employees": "Employés",
+      "/payroll": "Paie", "/reports": "Rapports", "/accounting": "Comptabilité",
+      "/login": "Connexion", "/agent": "Agent IA", "/appointments": "Rendez-vous",
+    };
+    if (exact[p]) return exact[p];
+    const part = p.split("/").filter(Boolean).pop() || "Accueil";
+    return part.replace(/[-_]/g, " ").replace(/^./, (c) => c.toUpperCase());
+  };
+  const route = () => location.pathname + location.search;
+  const nativePush = history.pushState.bind(history);
+  const tabs = [];
+  let active = 0;
+  let bar, tabList, overflowMenu, profileMenu, settingsPanel, settingsTimer, renderQueued = false;
+  const onLoginRoute = () => location.pathname === "/login" || location.pathname === "/register" || location.pathname.startsWith("/auth/");
+  const navigate = (path) => {
+    if (path === route()) return;
+    nativePush(null, "", path);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  };
+  const syncRoute = () => {
+    if (!tabs.length) tabs.push({ path: route(), title: tabRouteTitle(route()) });
+    tabs[active].path = route();
+    tabs[active].title = tabRouteTitle(route());
+    renderChrome();
+    ensureSettingsPanel();
+  };
+  history.pushState = function (...args) { const result = nativePush(...args); syncRoute(); return result; };
+  const nativeReplace = history.replaceState.bind(history);
+  history.replaceState = function (...args) { const result = nativeReplace(...args); syncRoute(); return result; };
+  window.addEventListener("popstate", syncRoute);
+  window.addEventListener("atlas-profile-changed", () => { renderProfile(); ensureSettingsPanel(); });
+
+  const button = (label, title, onClick, className) => {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.textContent = label;
+    element.title = title;
+    element.setAttribute("aria-label", title);
+    if (className) element.className = className;
+    element.addEventListener("click", onClick);
+    return element;
+  };
+  const closeMenus = () => { overflowMenu?.classList.remove("open"); profileMenu?.classList.remove("open"); };
+
+  function renderProfile() {
+    if (!bar) return;
+    const name = localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "Compte";
+    const role = localStorage.getItem("stock_role") || "";
+    const chip = bar.querySelector("#atlas-desktop-profile-chip");
+    if (chip) chip.textContent = String(name).slice(0, 22);
+    const who = profileMenu?.querySelector("#atlas-desktop-profile-name");
+    if (who) who.textContent = String(name) + (role ? " · " + role : "");
+  }
+
+  function renderChrome() {
+    if (!bar) return;
+    bar.hidden = onLoginRoute();
+    document.body.style.paddingTop = bar.hidden ? "" : "36px";
+    if (bar.hidden) return;
+    if (!tabs.length) tabs.push({ path: route(), title: tabRouteTitle(route()) });
+    tabList.replaceChildren();
+    tabs.forEach((tab, index) => {
+      const item = document.createElement("div");
+      item.className = "atlas-desktop-tab" + (index === active ? " active" : "");
+      item.setAttribute("role", "tab");
+      item.setAttribute("aria-selected", index === active ? "true" : "false");
+      const label = document.createElement("button");
+      label.type = "button";
+      label.className = "atlas-desktop-tab-label";
+      label.textContent = tab.title;
+      label.title = tab.path;
+      label.addEventListener("click", () => {
+        active = index;
+        closeMenus();
+        navigate(tab.path);
+        renderChrome();
+      });
+      item.appendChild(label);
+      if (tabs.length > 1) {
+        const close = button("×", "Fermer l’onglet", (event) => {
+          event.stopPropagation();
+          const closingActive = index === active;
+          tabs.splice(index, 1);
+          if (active > index) active -= 1;
+          if (active >= tabs.length) active = tabs.length - 1;
+          if (closingActive) navigate(tabs[active].path);
+          renderChrome();
+        }, "atlas-desktop-tab-close");
+        item.appendChild(close);
+      }
+      tabList.appendChild(item);
+    });
+    renderProfile();
+  }
+
+  function buildChrome() {
+    const style = document.createElement("style");
+    style.textContent = `
+      #atlas-desktop-tabs { position: fixed; top: 0; left: 0; right: 0; height: 36px; z-index: 2147483000; display: flex; align-items: stretch; gap: 0; padding: 0 8px; background: #18181b; color: #e4e4e7; border-bottom: 1px solid #3f3f46; font: 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; box-shadow: 0 2px 10px rgba(0,0,0,.24); }
+      #atlas-desktop-tabs[hidden] { display: none; }
+      #atlas-desktop-tab-list { display: flex; align-items: stretch; gap: 3px; min-width: 0; flex: 1; overflow: hidden; }
+      .atlas-desktop-tab { display: flex; align-items: center; min-width: 84px; max-width: 220px; margin-top: 5px; border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0; background: transparent; color: #a1a1aa; }
+      .atlas-desktop-tab.active { background: #27272a; color: #fafafa; border-color: #3f3f46; }
+      .atlas-desktop-tab-label { flex: 1; min-width: 0; padding: 0 9px; height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: transparent; color: inherit; border: 0; font: inherit; cursor: pointer; text-align: left; }
+      .atlas-desktop-tab-close { width: 22px; height: 22px; margin-right: 3px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; font-size: 15px; line-height: 1; }
+      .atlas-desktop-tab-close:hover, .atlas-desktop-chrome-action:hover { background: rgba(255,255,255,.12); }
+      .atlas-desktop-chrome-action { height: 28px; min-width: 28px; margin: 4px 2px 4px 0; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: #d4d4d8; cursor: pointer; font: 600 13px/1 system-ui, sans-serif; }
+      .atlas-desktop-chrome-menu { position: fixed; top: 35px; right: 8px; z-index: 2147483001; display: none; min-width: 210px; padding: 6px; border: 1px solid #3f3f46; border-radius: 10px; background: #1f1f23; color: #f4f4f5; box-shadow: 0 16px 40px rgba(0,0,0,.35); font: 13px/1.35 system-ui, sans-serif; }
+      .atlas-desktop-chrome-menu.open { display: block; }
+      .atlas-desktop-chrome-menu button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; color: inherit; text-align: left; cursor: pointer; font: inherit; }
+      .atlas-desktop-chrome-menu button:hover { background: rgba(255,255,255,.09); }
+      #atlas-desktop-profile-menu { right: 52px; }
+      #atlas-desktop-profile-name { padding: 7px 10px 8px; color: #a1a1aa; overflow-wrap: anywhere; }
+      #atlas-desktop-settings { color: inherit; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); border-radius: 14px; padding: 18px 20px; margin: 20px 0; font: 14px/1.5 system-ui, sans-serif; }
+      #atlas-desktop-settings h3 { margin: 0 0 4px; font-size: 17px; }
+      #atlas-desktop-settings .atlas-desktop-settings-row { display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 10px 0; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+      #atlas-desktop-settings label.atlas-desktop-settings-toggle { display: flex; align-items: flex-start; gap: 9px; width: 100%; cursor: pointer; }
+      #atlas-desktop-settings input[type="checkbox"] { margin-top: 3px; }
+      #atlas-desktop-settings .atlas-desktop-settings-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+      #atlas-desktop-settings .atlas-desktop-settings-actions button { padding: 7px 12px; border: 1px solid color-mix(in srgb, currentColor 28%, transparent); border-radius: 999px; background: color-mix(in srgb, currentColor 5%, transparent); color: inherit; cursor: pointer; font: 600 12px/1.2 system-ui, sans-serif; }
+      #atlas-desktop-settings button:disabled { opacity: .5; cursor: default; }
+      #atlas-desktop-settings .atlas-desktop-settings-status { min-height: 21px; margin: 4px 0 2px; opacity: .8; }
+    `;
+    document.head.appendChild(style);
+    bar = document.createElement("div");
+    bar.id = "atlas-desktop-tabs";
+    bar.setAttribute("role", "navigation");
+    bar.setAttribute("aria-label", "Onglets du bureau");
+    tabList = document.createElement("div");
+    tabList.id = "atlas-desktop-tab-list";
+    tabList.setAttribute("role", "tablist");
+    tabList.setAttribute("aria-label", "Onglets ouverts");
+    bar.appendChild(tabList);
+    bar.appendChild(button("+", "Nouvel onglet", () => {
+      tabs.push({ path: "/", title: tabRouteTitle("/") });
+      active = tabs.length - 1;
+      closeMenus();
+      navigate("/");
+      renderChrome();
+    }, "atlas-desktop-chrome-action"));
+    bar.appendChild(button("⌂", "Accueil", () => navigate("/"), "atlas-desktop-chrome-action"));
+    bar.appendChild(button("⚙", "Réglages", () => navigate("/settings"), "atlas-desktop-chrome-action"));
+    bar.appendChild(button("↻", "Recharger", () => location.reload(), "atlas-desktop-chrome-action"));
+    bar.appendChild(button("⋯", "Actions rapides", (event) => { event.stopPropagation(); const was = overflowMenu.classList.contains("open"); closeMenus(); if (!was) overflowMenu.classList.add("open"); }, "atlas-desktop-chrome-action"));
+    bar.appendChild(button("∙ Compte", "Compte et session", (event) => { event.stopPropagation(); const was = profileMenu.classList.contains("open"); closeMenus(); if (!was) profileMenu.classList.add("open"); }, "atlas-desktop-chrome-action"));
+    const chip = bar.lastChild;
+    chip.id = "atlas-desktop-profile-chip";
+    document.body.appendChild(bar);
+
+    overflowMenu = document.createElement("div");
+    overflowMenu.id = "atlas-desktop-overflow-menu";
+    overflowMenu.className = "atlas-desktop-chrome-menu";
+    overflowMenu.appendChild(button("Nouvel onglet au tableau de bord", "Nouvel onglet", () => { tabs.push({ path: "/", title: "Tableau de bord" }); active = tabs.length - 1; closeMenus(); navigate("/"); renderChrome(); }));
+    overflowMenu.appendChild(button("Réinitialiser les onglets", "Réinitialiser les onglets", () => { tabs.splice(0, tabs.length, { path: route(), title: tabRouteTitle(route()) }); active = 0; closeMenus(); renderChrome(); }));
+    overflowMenu.appendChild(button("Paramètres du bureau", "Paramètres du bureau", () => { closeMenus(); navigate("/settings"); }));
+    overflowMenu.appendChild(button("Recharger la fenêtre", "Recharger", () => location.reload()));
+    document.body.appendChild(overflowMenu);
+
+    profileMenu = document.createElement("div");
+    profileMenu.id = "atlas-desktop-profile-menu";
+    profileMenu.className = "atlas-desktop-chrome-menu";
+    const name = document.createElement("div");
+    name.id = "atlas-desktop-profile-name";
+    profileMenu.appendChild(name);
+    profileMenu.appendChild(button("Ouvrir les réglages", "Ouvrir les réglages", () => { closeMenus(); navigate("/settings"); }));
+    profileMenu.appendChild(button("Fermer la session", "Fermer la session", () => {
+      closeMenus();
+      const menuButton = document.querySelector(".ac-topbar-user-btn");
+      if (!menuButton) { location.assign("/login"); return; }
+      menuButton.click();
+      window.setTimeout(() => {
+        const logout = document.querySelector(".ac-user-dropdown-logout");
+        if (logout) logout.click();
+        window.setTimeout(() => document.querySelector(".ac-confirm-ok")?.click(), 90);
+      }, 90);
+    }));
+    document.body.appendChild(profileMenu);
+    document.addEventListener("click", closeMenus);
+    document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenus(); });
+  }
+
+  function settingsEl(tag, attrs, text) {
+    const element = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs || {})) element.setAttribute(key, value);
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+  function buildSettingsPanel() {
+    const panel = document.createElement("section");
+    panel.id = "atlas-desktop-settings";
+    panel.setAttribute("data-settings-anchor", "atlas-desktop-updates");
+    panel.appendChild(settingsEl("h3", {}, "Atlas Desktop · mises à jour et démarrage"));
+    const status = settingsEl("p", { class: "atlas-desktop-settings-status", role: "status" }, "Chargement de l’état local…");
+    panel.appendChild(status);
+    const actions = settingsEl("div", { class: "atlas-desktop-settings-actions" });
+    const check = settingsEl("button", { type: "button", id: "atlas-desktop-check-update" }, "Vérifier les mises à jour");
+    const install = settingsEl("button", { type: "button", id: "atlas-desktop-install-update" }, "Installer la mise à jour (silencieux)");
+    const refresh = settingsEl("button", { type: "button", id: "atlas-desktop-refresh-settings" }, "Actualiser");
+    actions.append(check, install, refresh);
+    panel.appendChild(actions);
+    const autoDownload = settingsEl("input", { type: "checkbox", id: "atlas-desktop-auto-download" });
+    const autoDownloadRow = settingsEl("label", { class: "atlas-desktop-settings-toggle" });
+    autoDownloadRow.append(autoDownload, settingsEl("span", {}, "Télécharger automatiquement les mises à jour disponibles en arrière-plan"));
+    const autoSilent = settingsEl("input", { type: "checkbox", id: "atlas-desktop-auto-silent" });
+    const autoSilentRow = settingsEl("label", { class: "atlas-desktop-settings-toggle" });
+    autoSilentRow.append(autoSilent, settingsEl("span", {}, "Installer automatiquement les mises à jour en silence et redémarrer (mises à jour automatiques)"));
+    const autostart = settingsEl("input", { type: "checkbox", id: "atlas-desktop-autostart" });
+    const autostartRow = settingsEl("label", { class: "atlas-desktop-settings-toggle" });
+    autostartRow.append(autostart, settingsEl("span", {}, "Démarrer Atlas Commerce à l’ouverture de session (démarrage automatique)"));
+    for (const row of [autoDownloadRow, autoSilentRow, autostartRow]) {
+      const wrap = settingsEl("div", { class: "atlas-desktop-settings-row" });
+      wrap.appendChild(row);
+      panel.appendChild(wrap);
+    }
+    const act = async (work) => {
+      if (!window.atlasDesktop) return;
+      try { applySettings(await work()); }
+      catch (error) { status.textContent = "Action bureau indisponible : " + String(error?.message || error); }
+    };
+    const snapshot = (value) => {
+      if (!value || typeof value !== "object") return null;
+      return value;
+    };
+    const applySettings = (value) => {
+      const state = snapshot(value);
+      if (!state) return;
+      const phases = { idle: "Prêt", checking: "Recherche en cours…", available: "Mise à jour disponible", downloading: "Téléchargement…", ready: "Téléchargée", installing: "Installation silencieuse…", up_to_date: "À jour", error: "Erreur" };
+      let text = phases[state.phase] || state.phase;
+      if (state.phase === "downloading" && state.progressTotal) text += " " + Math.min(100, Math.round(100 * state.progressReceived / state.progressTotal)) + "%";
+      if (state.availableVersion && !state.downloadedVersion) text += " · v" + state.availableVersion;
+      if (state.downloadedVersion) text += " · v" + state.downloadedVersion;
+      if (state.message) text += " — " + state.message;
+      status.textContent = text;
+      autoDownload.checked = !!state.autoDownload;
+      autoSilent.checked = !!state.autoSilent;
+      autostart.checked = !!state.autostart;
+      check.disabled = !state.canCheck;
+      install.disabled = !state.canInstall;
+      panel.dataset.version = state.currentVersion || "";
+      panel.dataset.phase = state.phase || "";
+      autostart.title = "État plateforme : " + (state.autostartState || "inconnu");
+    };
+    const refreshState = async () => {
+      try { applySettings(await window.atlasDesktop.getDesktopSettings()); }
+      catch (error) { status.textContent = String(error?.message || error); }
+    };
+    check.addEventListener("click", () => { void act(() => window.atlasDesktop.checkForUpdate()); });
+    install.addEventListener("click", () => { void act(() => window.atlasDesktop.installUpdate()); });
+    refresh.addEventListener("click", () => { void refreshState(); });
+    autoDownload.addEventListener("change", () => { void act(() => window.atlasDesktop.setAutoDownload(autoDownload.checked)); });
+    autoSilent.addEventListener("change", () => { void act(() => window.atlasDesktop.setAutoSilent(autoSilent.checked)); });
+    autostart.addEventListener("change", () => { void act(() => window.atlasDesktop.setAutostart(autostart.checked)); });
+    panel.__atlasRefresh = refreshState;
+    return panel;
+  }
+  function ensureSettingsPanel() {
+    if (onLoginRoute() || !location.pathname.startsWith("/settings")) {
+      settingsPanel?.remove();
+      return;
+    }
+    if (!settingsPanel) settingsPanel = buildSettingsPanel();
+    const host = document.querySelector(".content") || document.querySelector("main") || document.getElementById("root") || document.body;
+    if (host && settingsPanel.parentElement !== host) host.appendChild(settingsPanel);
+    if (!settingsTimer) {
+      settingsTimer = window.setInterval(() => {
+        if (settingsPanel?.isConnected) void settingsPanel.__atlasRefresh?.();
+      }, 900);
+    }
+    void settingsPanel.__atlasRefresh?.();
+  }
+  const scheduleChrome = () => {
+    if (renderQueued) return;
+    renderQueued = true;
+    window.requestAnimationFrame(() => { renderQueued = false; renderChrome(); ensureSettingsPanel(); });
+  };
+  const boot = () => {
+    buildChrome();
+    syncRoute();
+    new MutationObserver(scheduleChrome).observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("load", scheduleChrome);
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
+})();
+"##;
 
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
@@ -202,6 +578,33 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     }
     if (Object.prototype.hasOwnProperty.call(authenticated, "token")) throw new Error("token_exposed_to_frontend");
     assertNoTokenStorage();
+    const desktopTabs = document.querySelector("#atlas-desktop-tabs");
+    if (!desktopTabs || desktopTabs.hidden || !desktopTabs.querySelector(".atlas-desktop-tab")) throw new Error("desktop_tab_strip_missing");
+    const routeBeforeTabs = location.pathname + location.search;
+    desktopTabs.querySelector('button[aria-label="Nouvel onglet"]')?.click();
+    await waitFor(() => document.querySelectorAll(".atlas-desktop-tab").length === 2, 2500, "desktop_new_tab");
+    document.querySelector(".atlas-desktop-tab:last-child .atlas-desktop-tab-close")?.click();
+    await waitFor(() => document.querySelectorAll(".atlas-desktop-tab").length === 1, 2500, "desktop_close_tab");
+    await waitFor(() => location.pathname + location.search === routeBeforeTabs, 4000, "desktop_tab_restore_route");
+    const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
+    if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
+    const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
+    if (!autoDownloadOn?.autoDownload) throw new Error("desktop_auto_download_toggle_failed");
+    const autoSilentOn = await window.atlasDesktop.setAutoSilent(true);
+    if (!autoSilentOn?.autoSilent || !autoSilentOn?.autoDownload) throw new Error("desktop_auto_silent_toggle_failed");
+    const autoSilentOff = await window.atlasDesktop.setAutoSilent(false);
+    if (autoSilentOff?.autoSilent) throw new Error("desktop_auto_silent_off_failed");
+    const autoDownloadOff = await window.atlasDesktop.setAutoDownload(false);
+    if (autoDownloadOff?.autoDownload) throw new Error("desktop_auto_download_off_failed");
+    if (!window.atlasDesktop.getDesktopSettings || !window.atlasDesktop.checkForUpdate || !window.atlasDesktop.installUpdate) throw new Error("desktop_update_actions_missing");
+    desktopTabs.querySelector('button[aria-label="Réglages"]')?.click();
+    const desktopSettingsPanel = await waitFor(() => document.querySelector("#atlas-desktop-settings"), 8000, "desktop_settings_panel");
+    await waitFor(() => !!desktopSettingsPanel.dataset.version, 6000, "desktop_settings_panel_ready");
+    if (desktopSettingsPanel.dataset.version !== initialDesktopSettings.currentVersion) throw new Error("desktop_settings_panel_version_mismatch");
+    if (!desktopSettingsPanel.querySelector("#atlas-desktop-auto-silent") || !desktopSettingsPanel.querySelector("#atlas-desktop-autostart")) throw new Error("desktop_settings_controls_missing");
+    window.history.pushState(null, "", routeBeforeTabs);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await waitFor(() => location.pathname + location.search === routeBeforeTabs, 8000, "desktop_leave_settings");
     const errorViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/error", method: "GET" });
     if (errorViaApi?.status !== 422 || errorViaApi?.body?.code !== "VALIDATION_TEST") throw new Error("api_error_status_not_forwarded");
     if (JSON.stringify(errorViaApi).includes("must-not-leak")) throw new Error("api_error_token_not_redacted");
@@ -230,6 +633,22 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     if (!oversizedApiRejected) throw new Error("api_oversized_request_not_rejected");
     const oversizedDirect = await fetch("/api/proxy/should-not-reach", { method: "POST", headers: { "content-type": "text/plain" }, body: hugeRequest });
     if (oversizedDirect.status !== 413) throw new Error("direct_oversized_request_status_" + oversizedDirect.status);
+    const connectivityEvents = [];
+    window.addEventListener("offline", () => connectivityEvents.push("offline"));
+    window.addEventListener("online", () => connectivityEvents.push("online"));
+    const offlineApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/offline", method: "GET" });
+    if (offlineApi?.status !== 502 || offlineApi?.body?.code !== "desktop_proxy_unavailable") throw new Error("offline_api_error_missing");
+    if (navigator.onLine !== false || !connectivityEvents.includes("offline")) throw new Error("offline_signal_missing_for_api_request");
+    await waitFor(() => document.querySelector(".atlas-offline"), 4000, "offline_indicator");
+    const offlineSession = await window.atlasDesktop.getSessionStatus();
+    if (offlineSession?.status !== "ok" || offlineSession?.session?.state !== "authenticated") throw new Error("vault_session_lost_offline");
+    const onlineAgain = await window.atlasDesktop.apiRequest({ path: "/api/auth/me", method: "GET" });
+    if (onlineAgain?.status !== 200 || navigator.onLine !== true || connectivityEvents[connectivityEvents.length - 1] !== "online") throw new Error("online_recovery_missing_for_api_request");
+    await waitFor(() => !document.querySelector(".atlas-offline"), 4000, "offline_indicator_clear");
+    await fetch("/api/proxy/offline").catch(() => {});
+    if (navigator.onLine !== false || connectivityEvents[connectivityEvents.length - 1] !== "offline") throw new Error("offline_signal_missing_for_direct_fetch");
+    const onlineDirect = await fetch("/api/auth/device-status", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    if (onlineDirect.status !== 200 || navigator.onLine !== true || connectivityEvents[connectivityEvents.length - 1] !== "online") throw new Error("online_recovery_missing_for_direct_fetch");
     sessionStorage.setItem("atlas-smoke-phase", "logout-expected");
     const userButton = await waitFor(() => document.querySelector(".ac-topbar-user-btn"), 10000, "user_menu_button");
     userButton.click();
@@ -340,6 +759,7 @@ fn asset_response(
 
 /// Upper bound enforced by the worker for every IPC request.
 pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const DESKTOP_SETTINGS_PATH: &str = "/__atlas/settings";
 
 fn encode_response(response: Response) -> HttpResponse<Cow<'static, [u8]>> {
     match response.to_json() {
@@ -403,37 +823,22 @@ fn api_proxy_json_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u
             media_type.as_str(),
             "application/xml" | "application/javascript" | "application/x-www-form-urlencoded"
         );
-    let Some(body) = (if is_json {
-        Some(
-            serde_json::from_slice::<serde_json::Value>(&reply.body)
-                .unwrap_or(serde_json::Value::Null),
-        )
+    let body = if reply.body.is_empty() {
+        // Empty responses keep their real status (204/304/etc.) regardless of
+        // the declared media type; there are no binary bytes to lose.
+        serde_json::Value::String(String::new())
+    } else if is_json {
+        serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap_or(serde_json::Value::Null)
     } else if is_text {
-        std::str::from_utf8(&reply.body)
-            .ok()
-            .map(|text| serde_json::Value::String(text.to_owned()))
+        let Ok(text) = std::str::from_utf8(&reply.body) else {
+            return api_proxy_binary_unsupported();
+        };
+        serde_json::Value::String(text.to_owned())
     } else {
-        None
-    }) else {
         // `DesktopApiResponse.body` is a JSON value. Do not silently turn
         // arbitrary binary bytes into lossy UTF-8: the direct `/api/*` route
         // forwards raw bytes exactly, while the JSON wrapper rejects them.
-        let error = serde_json::json!({
-            "status": 415_u16,
-            "headers": { "content-type": "application/json; charset=utf-8" },
-            "body": {
-                "success": false,
-                "code": "desktop_binary_unsupported",
-                "error": "Utilisez le fetch direct pour les réponses binaires."
-            }
-        });
-        return match serde_json::to_vec(&error) {
-            Ok(bytes) => response_json(bytes),
-            Err(_) => json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                br#"{"error":"response_unavailable"}"#,
-            ),
-        };
+        return api_proxy_binary_unsupported();
     };
     let envelope = serde_json::json!({
         "status": reply.status,
@@ -441,6 +846,25 @@ fn api_proxy_json_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u
         "body": body,
     });
     match serde_json::to_vec(&envelope) {
+        Ok(bytes) => response_json(bytes),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            br#"{"error":"response_unavailable"}"#,
+        ),
+    }
+}
+
+fn api_proxy_binary_unsupported() -> HttpResponse<Cow<'static, [u8]>> {
+    let error = serde_json::json!({
+        "status": 415_u16,
+        "headers": { "content-type": "application/json; charset=utf-8" },
+        "body": {
+            "success": false,
+            "code": "desktop_binary_unsupported",
+            "error": "Utilisez le fetch direct pour les réponses binaires."
+        }
+    });
+    match serde_json::to_vec(&error) {
         Ok(bytes) => response_json(bytes),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -483,8 +907,29 @@ pub fn run_with_bridge(
         .unwrap_or_else(|_| r#"{"state":"anonymous"}"#.to_owned());
     let ipc = IpcDispatcher::spawn(Arc::clone(&bridge), IPC_REQUEST_TIMEOUT);
     let api_proxy = ApiProxyDispatcher::spawn(bridge, IPC_REQUEST_TIMEOUT);
+    let exit_requested = Arc::new(AtomicBool::new(false));
+    let settings_path = if smoke_test {
+        let path = std::env::temp_dir().join(format!(
+            "atlas-webview-smoke-settings-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    } else {
+        atlas_core::AppPaths::discover().settings_file()
+    };
     let mut event_loop: EventLoop<()> = EventLoop::new();
     let loop_proxy = event_loop.create_proxy();
+    let wake_proxy = loop_proxy.clone();
+    let desktop_settings = Arc::new(DesktopSettings::new(
+        settings_path,
+        Arc::clone(&exit_requested),
+        !smoke_test,
+        Some(Arc::new(move || {
+            let _ = wake_proxy.send_event(());
+        })),
+    ));
+    let settings_handler = Arc::clone(&desktop_settings);
     let window = WindowBuilder::new()
         .with_title("Atlas Commerce")
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
@@ -493,7 +938,9 @@ pub fn run_with_bridge(
 
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
-    let base_script = format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}");
+    let base_script = format!(
+        "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{DESKTOP_CHROME_SCRIPT}"
+    );
     let script = match (smoke_test, extra_smoke_script) {
         (_, Some(extra)) => format!("{base_script}\n{extra}"),
         (true, None) => format!("{base_script}\n{SMOKE_SCRIPT}"),
@@ -599,6 +1046,39 @@ pub fn run_with_bridge(
                 });
                 return;
             }
+            if request.uri().path() == DESKTOP_SETTINGS_PATH {
+                if *request.method() != Method::POST {
+                    responder.respond(json_error(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        br#"{"error":"method_not_allowed"}"#,
+                    ));
+                    return;
+                }
+                let command = match serde_json::from_slice::<DesktopSettingsCommand>(request.body())
+                {
+                    Ok(command) => command,
+                    Err(_) => {
+                        responder.respond(json_error(
+                            StatusCode::BAD_REQUEST,
+                            br#"{"error":"invalid_settings_command"}"#,
+                        ));
+                        return;
+                    }
+                };
+                let reply = settings_handler.execute(command);
+                let bytes = match serde_json::to_vec(&reply) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        responder.respond(json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            br#"{"error":"settings_reply_unavailable"}"#,
+                        ));
+                        return;
+                    }
+                };
+                responder.respond(response_json(bytes));
+                return;
+            }
             if request.uri().path().starts_with("/api/") {
                 if request.body().len() > atlas_api::proxy::MAX_PROXY_REQUEST_BYTES {
                     responder.respond(json_error(
@@ -685,8 +1165,13 @@ pub fn run_with_bridge(
         .map_err(|error| format!("webview unavailable: {error}"))?;
 
     let smoke_ok_for_loop = Arc::clone(&smoke_ok);
+    let exit_requested_for_loop = Arc::clone(&exit_requested);
     event_loop.run_return(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        if exit_requested_for_loop.load(Ordering::SeqCst) {
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
         if smoke_test
             && (smoke_ok_for_loop.load(Ordering::SeqCst) || smoke_failed.load(Ordering::SeqCst))
         {
@@ -722,6 +1207,17 @@ mod tests {
         assert!(!BRIDGE_INIT_SCRIPT.contains("sessionStorage"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("indexedDB"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("console."));
+    }
+
+    #[test]
+    fn desktop_chrome_exposes_tabs_and_settings_without_writing_storage() {
+        assert!(DESKTOP_CHROME_SCRIPT.contains("atlas-desktop-tabs"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("atlas-desktop-settings"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("checkForUpdate"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("setAutostart"));
+        assert!(DESKTOP_CHROME_SCRIPT.contains("Démarrer Atlas Commerce"));
+        assert!(!DESKTOP_CHROME_SCRIPT.contains("setItem"));
+        assert!(!DESKTOP_CHROME_SCRIPT.contains("stock_auth_token"));
     }
 
     #[test]
@@ -805,6 +1301,18 @@ mod tests {
             value["headers"]["content-type"],
             "application/json; charset=utf-8"
         );
+
+        let empty = api_proxy_json_response(ApiProxyReply {
+            status: 204,
+            headers: BTreeMap::from([(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )]),
+            body: Vec::new(),
+        });
+        let value: serde_json::Value = serde_json::from_slice(empty.body()).unwrap();
+        assert_eq!(value["status"], 204);
+        assert_eq!(value["body"], "");
 
         let text = api_proxy_json_response(ApiProxyReply {
             status: 200,

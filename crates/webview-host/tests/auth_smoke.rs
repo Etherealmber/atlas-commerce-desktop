@@ -221,6 +221,10 @@ fn handle_connection(mut socket: TcpStream, state: Arc<MockState>) {
             );
             let _ = socket.write_all(headers.as_bytes());
         }
+        "/api/proxy/offline" => {
+            // Drop the connection without a response: the Rust proxy reports
+            // desktop_proxy_unavailable and the WebView adapter marks offline.
+        }
         _ => {
             send_response(&mut socket, "200 OK", r#"{"success":true,"data":[]}"#);
         }

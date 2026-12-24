@@ -24,6 +24,9 @@ thiserror.workspace = true
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 tao = "0.38"
+atlas-ui = { path = "../ui" }
+fastframe-autostart.workspace = true
+fastframe-update.workspace = true
 
 [lib]
 name = "atlas_webview_host"

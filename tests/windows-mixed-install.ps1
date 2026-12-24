@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-health-fixture.ps1')
+. (Join-Path $PSScriptRoot '..\scripts\windows-installer-engine.ps1')
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'This destructive packaging test requires a disposable GitHub-hosted runner.'
 }
@@ -34,8 +35,8 @@ try {
 if (-not (Test-Path (Join-Path $msiDir 'atlas-commerce-desktop.exe'))) { throw 'MSI binary missing' }
 if (-not (Test-Path (Join-Path $msiDir 'web-dist\index.html'))) { throw 'MSI web-dist bundle missing' }
     $args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/SERVERURL=$($fixture.Url)", "/DIR=`"$innoDir`"")
-    $p = Start-Process -FilePath $InnoSetup -ArgumentList $args -Wait -PassThru
-    if ($p.ExitCode -ne 0) { throw "Inno install failed: $($p.ExitCode)" }
+    $innoExit = Invoke-AtlasInstallerEngine -FilePath $InnoSetup -ArgumentList $args -Kind inno -Label 'Installation Inno' -NoAnimation
+    if ($innoExit -ne 0) { throw "Inno install failed: $innoExit" }
 if (-not (Test-Path $key) -or -not (Test-Path (Join-Path $innoDir 'atlas-commerce-desktop.exe'))) { throw 'Inno install missing' }
 if (-not (Test-Path (Join-Path $innoDir 'web-dist\index.html'))) { throw 'Inno web-dist bundle missing' }
     if (-not (Test-Path (Join-Path $msiDir 'atlas-commerce-desktop.exe'))) { throw 'MSI copy disappeared' }
@@ -44,8 +45,8 @@ if (-not (Test-Path (Join-Path $innoDir 'web-dist\index.html'))) { throw 'Inno w
     $msiInstalled = $false
     if (-not (Test-Path (Join-Path $innoDir 'atlas-commerce-desktop.exe'))) { throw 'MSI uninstall removed Inno binary' }
     # MSI and Inno both own the protocol: re-run Inno to restore its entries.
-    $p = Start-Process -FilePath $InnoSetup -ArgumentList $args -Wait -PassThru
-    if ($p.ExitCode -ne 0) { throw "Inno repair failed: $($p.ExitCode)" }
+    $innoExit = Invoke-AtlasInstallerEngine -FilePath $InnoSetup -ArgumentList $args -Kind inno -Label 'Réparation Inno' -NoAnimation
+    if ($innoExit -ne 0) { throw "Inno repair failed: $innoExit" }
     $command = (Get-ItemProperty 'HKCU:\Software\Classes\atlascommerce\shell\open\command').'(default)'
     if (-not $command.Contains((Join-Path $innoDir 'atlas-commerce-desktop.exe'))) { throw 'Protocol not restored to Inno copy' }
     if (Test-Path (Join-Path $msiDir 'atlas-commerce-desktop.exe')) { throw 'MSI binary remains after uninstall' }
@@ -59,8 +60,8 @@ finally {
     }
     $uninstaller = Join-Path $innoDir 'unins000.exe'
     if (Test-Path $uninstaller) {
-        $p = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
-        if ($p.ExitCode -ne 0) { Write-Warning "Cleanup Inno failed: $($p.ExitCode)" }
+        $uninstallExit = Invoke-AtlasInstallerEngine -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Kind inno -Label 'Désinstallation Inno' -NoAnimation -AllowFailure
+        if ($uninstallExit -ne 0) { Write-Warning "Cleanup Inno failed: $uninstallExit" }
     }
     if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 }
