@@ -1,7 +1,6 @@
 // Non-visual state reporter for the native Rust shell. It never creates DOM or
 // touches credentials; the tab bar and menus are drawn by native_shell.rs.
 (() => {
-  try { document.documentElement.classList.add("atlas-native-shell"); } catch { /* older engine */ }
   let last = "";
   const readShellPrefs = () => {
     const fallback = { compactTabs: false, wheelCyclesTabs: true, newTab: "dashboard" };
@@ -26,9 +25,9 @@
   const report = () => {
     try {
       const root = document.documentElement;
-      if (!root.classList.contains("atlas-native-shell")) {
-        root.classList.add("atlas-native-shell");
-      }
+      // The floating web top bar is intentionally restored below the native
+      // Atlas chrome; keep the old single-topbar class off the document.
+      root.classList.remove("atlas-native-shell");
       hideSidebarChrome();
       const name = (localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "").trim();
       const authenticated = !!document.querySelector(".ac-topbar-user-btn") || !!localStorage.getItem("stock_auth_user");

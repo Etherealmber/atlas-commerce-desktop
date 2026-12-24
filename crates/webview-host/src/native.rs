@@ -34,12 +34,17 @@ use tao::window::WindowBuilder;
 #[cfg(target_os = "windows")]
 use wry::Rect;
 #[cfg(target_os = "windows")]
+use wry::WebViewBuilderExtWindows;
+#[cfg(target_os = "windows")]
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Method, Response as HttpResponse, StatusCode, header::CONTENT_TYPE};
 use wry::{WebContext, WebViewBuilder};
 
 /// Preload API injected into the local document. Passwords are passed through
 /// the local custom-scheme request only; responses never carry a token.
+#[cfg(target_os = "windows")]
+const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --enable-zero-copy";
+
 pub const BRIDGE_INIT_SCRIPT: &str = r#"
 (() => {
   const pending = new Map();
@@ -161,6 +166,7 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 /// Non-secret route/theme/profile reporter for the native Rust chrome. It never
 /// creates DOM and never reads or writes a session credential.
 const SHELL_STATE_SCRIPT: &str = include_str!("shell_state.js");
+const LOADING_SCREEN_SCRIPT: &str = include_str!("loading_screen.js");
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
 /// trip. The title is the only signal read by Rust; no credential is involved.
@@ -296,7 +302,10 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     if (Object.prototype.hasOwnProperty.call(authenticated, "token")) throw new Error("token_exposed_to_frontend");
     assertNoTokenStorage();
     if (document.querySelector("#atlas-desktop-tabs, #atlas-desktop-settings, .atlas-desktop-chrome-menu")) throw new Error("js_chrome_still_injected");
-    await waitFor(() => document.documentElement.classList.contains("atlas-native-shell") && getComputedStyle(document.querySelector(".ac-desktop-dock")).display === "none", 5000, "native_shell_single_topbar");
+    await waitFor(() => {
+      const dock = document.querySelector(".ac-desktop-dock");
+      return dock && !document.documentElement.classList.contains("atlas-native-shell") && getComputedStyle(dock).display !== "none";
+    }, 5000, "web_floating_topbar_restored");
     const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
     if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
     const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
@@ -618,6 +627,11 @@ fn webview_bounds(window: &tao::window::Window, chrome_visible: bool) -> Rect {
 
 #[cfg(target_os = "windows")]
 fn sync_webview_layout(webview: &wry::WebView, shell: &NativeShell, window: &tao::window::Window) {
+    // A frameless minimized window can report a tiny nonzero client before the
+    // restored bounds arrive. Keep the desktop layout while iconic.
+    if window.is_minimized() {
+        return;
+    }
     let size = window.inner_size();
     // Minimizing a Tao window reports a zero-sized client. Keep the last
     // visible bounds instead of squeezing both children into a 1x1 mobile
@@ -908,12 +922,12 @@ pub fn run_with_bridge(
 
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
-    // The native toolbar is a Windows Win32 shell. macOS keeps the web
-    // document's own floating top bar as its fallback, so only Windows opts
-    // into the `atlas-native-shell` layout mode.
+    // The native toolbar is a Windows Win32 shell. The web core's floating
+    // top bar stays visible below it, so the old single-topbar class is not
+    // applied. macOS/browser keep the same web bar without native chrome.
     let base_script = if cfg!(target_os = "windows") {
         format!(
-            "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
+            "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{LOADING_SCREEN_SCRIPT}\n{SHELL_STATE_SCRIPT}"
         )
     } else {
         format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}")
@@ -937,8 +951,11 @@ pub fn run_with_bridge(
         let _ = std::fs::remove_dir_all(&profile);
         profile
     }));
-    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
-        .with_initialization_script(script)
+    let builder =
+        WebViewBuilder::new_with_web_context(&mut context).with_initialization_script(script);
+    #[cfg(target_os = "windows")]
+    let builder = builder.with_additional_browser_args(GPU_BROWSER_ARGS);
+    let mut builder = builder
         .with_asynchronous_custom_protocol("atlas".into(), move |_id, request, responder| {
             if smoke_test {
                 if let Ok(mut log) = std::fs::OpenOptions::new()
@@ -1263,6 +1280,8 @@ mod tests {
         assert!(!SHELL_STATE_SCRIPT.contains("innerHTML"));
         assert!(!SHELL_STATE_SCRIPT.contains("setItem"));
         assert!(!SHELL_STATE_SCRIPT.contains("atlas-desktop-tabs"));
+        assert!(LOADING_SCREEN_SCRIPT.contains("Atlas Commerce"));
+        assert!(LOADING_SCREEN_SCRIPT.contains("@keyframes atlas-boot-spin"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("atlas-desktop-tabs"));
     }
 

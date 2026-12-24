@@ -16,9 +16,10 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn,
     CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, UpdateWindow,
+    FF_DONTCARE, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, RoundRect, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetStretchBltMode,
+    SetTextColor, SetWindowRgn, StretchBlt, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -2074,6 +2075,61 @@ unsafe fn text_width(hdc: HDC, value: &str, font: HFONT) -> i32 {
     }
 }
 
+/// Atlas sunburst: eighteen radial bars and the longer right-hand marker,
+/// rendered at 4x and halftone-downsampled so the GDI edges stay smooth.
+/// It uses the active theme ink so it flips with light/dark mode.
+unsafe fn draw_atlas_logo(
+    hdc: HDC,
+    left: i32,
+    top: i32,
+    size: i32,
+    tint: COLORREF,
+    background: COLORREF,
+) {
+    unsafe {
+        let supersample = 4;
+        let big = size.max(1) * supersample;
+        let memory = CreateCompatibleDC(Some(hdc));
+        let bitmap = CreateCompatibleBitmap(hdc, big, big);
+        let old_bitmap = SelectObject(memory, HGDIOBJ(bitmap.0));
+        fill(memory, 0, 0, big, big, background);
+        let stroke = ((big as f32) * 0.042).round().max(1.0) as i32;
+        let pen = CreatePen(PS_SOLID, stroke, tint);
+        let old_pen = SelectObject(memory, HGDIOBJ(pen.0));
+        let center = big / 2;
+        let radius = (big as f32 * 0.5 - stroke as f32 - 1.0).max(1.0) as f64;
+        for index in 0..18 {
+            let angle = index as f64 * std::f64::consts::TAU / 18.0;
+            let (inner, outer) = if index == 0 { (0.0, 1.0) } else { (0.5, 0.92) };
+            let x1 = center + (angle.cos() * radius * inner).round() as i32;
+            let y1 = center + (angle.sin() * radius * inner).round() as i32;
+            let x2 = center + (angle.cos() * radius * outer).round() as i32;
+            let y2 = center + (angle.sin() * radius * outer).round() as i32;
+            let _ = MoveToEx(memory, x1, y1, None);
+            let _ = LineTo(memory, x2, y2);
+        }
+        let _ = SelectObject(memory, old_pen);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = SetStretchBltMode(hdc, HALFTONE);
+        let _ = StretchBlt(
+            hdc,
+            left,
+            top,
+            size,
+            size,
+            Some(memory),
+            0,
+            0,
+            big,
+            big,
+            SRCCOPY,
+        );
+        let _ = SelectObject(memory, old_bitmap);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(memory);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_chrome(
     hdc: HDC,
@@ -2131,40 +2187,17 @@ unsafe fn draw_chrome(
         }
         let tab_y = ((height - tab_height) / 2).max(0);
         let strip_right = separator_x - px(8.0, scale);
-        let brand_wide = width >= px(960.0, scale);
-        let brand_size = px(26.0, scale);
-        let brand_width = brand_size + if brand_wide { px(52.0, scale) } else { 0 };
-        let brand_gap = if brand_wide {
-            px(10.0, scale)
-        } else {
-            px(6.0, scale)
-        };
-        let tab_origin = pad + brand_width + brand_gap;
-        let brand_top = ((height - brand_size) / 2).max(0);
-        let mark = RECT {
-            left: pad,
-            top: brand_top,
-            right: pad + brand_size,
-            bottom: brand_top + brand_size,
-        };
-        rounded_fill(hdc, &mark, px(7.0, scale), palette.brand);
-        text(
+        let brand_size = px(30.0, scale);
+        let brand_gap = px(10.0, scale);
+        let tab_origin = pad + brand_size + brand_gap;
+        draw_atlas_logo(
             hdc,
-            "A",
-            &mark,
-            fonts.semibold,
-            color(255, 255, 255),
-            centered,
+            pad,
+            (height - brand_size) / 2,
+            brand_size,
+            palette.ink,
+            palette.paper,
         );
-        if brand_wide {
-            let word = RECT {
-                left: mark.right + px(6.0, scale),
-                top: tab_y,
-                right: pad + brand_width,
-                bottom: tab_y + tab_height,
-            };
-            text(hdc, "Atlas", &word, fonts.semibold, palette.ink, text_flags);
-        }
         let available = (strip_right - tab_origin).max(1);
         let visible_tabs = visible_tab_indices(model);
         let tab_count = visible_tabs.len().max(1) as i32;
