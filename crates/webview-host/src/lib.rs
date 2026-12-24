@@ -47,6 +47,9 @@ pub mod bridge;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod desktop_settings;
 
+#[cfg(target_os = "windows")]
+pub mod native_shell;
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod native;
 

@@ -10,18 +10,31 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::bridge::{
     ApiProxyCall, ApiProxyDispatcher, ApiProxyReply, ApiProxyRequest, DesktopBridge, IpcDispatcher,
 };
 use crate::desktop_settings::{DesktopSettings, DesktopSettingsCommand};
-use atlas_core::desktop_ipc_contract::{Response, parse_request};
+#[cfg(target_os = "windows")]
+use crate::native_shell::{
+    NativeShell, ShellAction, ShellEvent, ShellMenuResult, ShellModel, ShellStatus,
+    TOOLBAR_HEIGHT_LOGICAL,
+};
+use atlas_core::desktop_ipc_contract::{Response, SessionState, parse_request};
 use atlas_core::web_dist::{API_PROXY_PATH, IPC_PATH, WebBundle, WebBundleError};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::run_return::EventLoopExtRunReturn;
+#[cfg(target_os = "windows")]
+use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
+#[cfg(target_os = "windows")]
+use wry::Rect;
+#[cfg(target_os = "windows")]
+use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Method, Response as HttpResponse, StatusCode, header::CONTENT_TYPE};
 use wry::{WebContext, WebViewBuilder};
 
@@ -150,399 +163,8 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 /// autostart card inside the web Settings screen. All privileged operations
 /// go through the closed host command endpoint; nothing here reads or writes
 /// a session credential.
-const DESKTOP_CHROME_SCRIPT: &str = r##"
-(() => {
-  const tabRouteTitle = (path) => {
-    const p = String(path || "/").split("?")[0];
-    const exact = {
-      "/": "Tableau de bord", "/dashboard": "Tableau de bord", "/settings": "Réglages",
-      "/products": "Produits", "/stock": "Stock", "/inventory": "Inventaire",
-      "/sales": "Ventes", "/invoices": "Factures", "/clients": "Clients",
-      "/suppliers": "Fournisseurs", "/expenses": "Dépenses", "/employees": "Employés",
-      "/payroll": "Paie", "/reports": "Rapports", "/accounting": "Comptabilité",
-      "/login": "Connexion", "/agent": "Agent IA", "/appointments": "Rendez-vous",
-    };
-    if (exact[p]) return exact[p];
-    const part = p.split("/").filter(Boolean).pop() || "Accueil";
-    return part.replace(/[-_]/g, " ").replace(/^./, (c) => c.toUpperCase());
-  };
-  const route = () => location.pathname + location.search;
-  const nativePush = history.pushState.bind(history);
-  const tabs = [];
-  let active = 0;
-  let bar, tabList, overflowMenu, profileMenu, overflowTrigger, profileTrigger, settingsPanel, settingsTimer, renderQueued = false;
-  const onLoginRoute = () => location.pathname === "/login" || location.pathname === "/register" || location.pathname.startsWith("/auth/");
-  const navigate = (path) => {
-    if (path === route()) return;
-    nativePush(null, "", path);
-    window.dispatchEvent(new PopStateEvent("popstate"));
-  };
-  const syncRoute = () => {
-    if (!tabs.length) tabs.push({ path: route(), title: tabRouteTitle(route()) });
-    tabs[active].path = route();
-    tabs[active].title = tabRouteTitle(route());
-    renderChrome();
-    ensureSettingsPanel();
-  };
-  history.pushState = function (...args) { const result = nativePush(...args); syncRoute(); return result; };
-  const nativeReplace = history.replaceState.bind(history);
-  history.replaceState = function (...args) { const result = nativeReplace(...args); syncRoute(); return result; };
-  window.addEventListener("popstate", syncRoute);
-  window.addEventListener("atlas-profile-changed", () => { renderProfile(); ensureSettingsPanel(); });
-
-  const ICON_PATHS = {
-    close: '<path d="M6 6l12 12M18 6 6 18"/>',
-    plus: '<path d="M12 5v14M5 12h14"/>',
-    home: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5z"/>',
-    settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
-    refresh: '<path d="M20 11a8 8 0 1 0 1 5"/><path d="M20 4v7h-7"/>',
-    more: '<circle cx="5" cy="12" r="1.25" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.25" fill="currentColor" stroke="none"/>',
-    logout: '<path d="M10 17l5-5-5-5M15 12H3"/><path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4"/>',
-  };
-  const iconSvg = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICON_PATHS[name] || ""}</svg>`;
-  const button = (label, title, onClick, className, iconName) => {
-    const element = document.createElement("button");
-    element.type = "button";
-    element.textContent = label;
-    if (iconName) element.insertAdjacentHTML("afterbegin", iconSvg(iconName));
-    element.title = title;
-    element.setAttribute("aria-label", title);
-    if (className) element.className = className;
-    element.addEventListener("click", onClick);
-    return element;
-  };
-  const closeMenus = () => {
-    overflowMenu?.classList.remove("open");
-    profileMenu?.classList.remove("open");
-    overflowTrigger?.setAttribute("aria-expanded", "false");
-    profileTrigger?.setAttribute("aria-expanded", "false");
-  };
-
-  function renderProfile() {
-    if (!bar) return;
-    const name = String(localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "Compte").trim() || "Compte";
-    const role = String(localStorage.getItem("stock_role") || "").trim();
-    const initials = name.split(/\s+/).slice(0, 2).map((part) => part.slice(0, 1)).join("").toUpperCase() || "A";
-    const chip = bar.querySelector("#atlas-desktop-profile-chip");
-    if (chip) chip.textContent = name.slice(0, 22);
-    const avatar = bar.querySelector("#atlas-desktop-profile-avatar");
-    if (avatar) avatar.textContent = initials;
-    const who = profileMenu?.querySelector("#atlas-desktop-profile-name");
-    if (who) who.textContent = name;
-    const whoRole = profileMenu?.querySelector("#atlas-desktop-profile-role");
-    if (whoRole) whoRole.textContent = role || "Session locale";
-    const menuAvatar = profileMenu?.querySelector("#atlas-desktop-profile-avatar-menu");
-    if (menuAvatar) menuAvatar.textContent = initials;
-  }
-
-  function renderChrome() {
-    if (!bar) return;
-    bar.hidden = onLoginRoute();
-    document.documentElement.style.setProperty("--atlas-desktop-chrome-height", bar.hidden ? "0px" : "40px");
-    document.body.style.paddingTop = bar.hidden ? "" : "var(--atlas-desktop-chrome-height)";
-    if (bar.hidden) return;
-    if (!tabs.length) tabs.push({ path: route(), title: tabRouteTitle(route()) });
-    tabList.replaceChildren();
-    tabs.forEach((tab, index) => {
-      const item = document.createElement("div");
-      item.className = "atlas-desktop-tab" + (index === active ? " active" : "");
-      item.setAttribute("role", "tab");
-      item.setAttribute("aria-selected", index === active ? "true" : "false");
-      const label = document.createElement("button");
-      label.type = "button";
-      label.className = "atlas-desktop-tab-label";
-      label.textContent = tab.title;
-      label.title = tab.path;
-      label.addEventListener("click", () => {
-        active = index;
-        closeMenus();
-        navigate(tab.path);
-        renderChrome();
-      });
-      item.appendChild(label);
-      if (tabs.length > 1) {
-        const close = button("", "Fermer l’onglet", (event) => {
-          event.stopPropagation();
-          const closingActive = index === active;
-          tabs.splice(index, 1);
-          if (active > index) active -= 1;
-          if (active >= tabs.length) active = tabs.length - 1;
-          if (closingActive) navigate(tabs[active].path);
-          renderChrome();
-        }, "atlas-desktop-tab-close", "close");
-        item.appendChild(close);
-      }
-      tabList.appendChild(item);
-    });
-    renderProfile();
-  }
-
-  function buildChrome() {
-    const style = document.createElement("style");
-    style.textContent = `
-      html body .ac-topbar { top: var(--atlas-desktop-chrome-height, 0px) !important; }
-      #atlas-desktop-tabs { position: fixed; top: 0; left: 0; right: 0; height: var(--atlas-desktop-chrome-height, 40px); z-index: 2147483000; display: flex; align-items: center; gap: 0; padding: 0 10px; background: var(--ac-paper, #ffffff); color: var(--ac-ink, #0f172a); border-bottom: 1px solid var(--ac-line, #e8eaef); font: 500 13px/1.2 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); box-shadow: none; }
-      #atlas-desktop-tabs[hidden] { display: none; }
-      #atlas-desktop-tab-list { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; height: 100%; overflow: hidden; }
-      .atlas-desktop-tab { display: flex; align-items: center; flex: 0 1 auto; height: 32px; min-width: 88px; max-width: 220px; margin-top: 4px; border: 1px solid transparent; border-radius: var(--atlas-radius, 4px) var(--atlas-radius, 4px) 0 0; background: transparent; color: var(--ac-muted, #64748b); }
-      .atlas-desktop-tab:hover { background: var(--ac-nav-hover, #f1f5f9); color: var(--ac-ink, #0f172a); }
-      .atlas-desktop-tab.active { background: var(--ac-bg, #f4f5f7); color: var(--ac-ink, #0f172a); border-color: var(--ac-line, #e8eaef); box-shadow: inset 0 -2px 0 var(--ac-primary, #0a0a0a); font-weight: 650; }
-      .atlas-desktop-tab-label { flex: 1; min-width: 0; padding: 0 9px; height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: transparent; color: inherit; border: 0; font: inherit; cursor: pointer; text-align: left; }
-      .atlas-desktop-tab-close { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 24px; height: 24px; margin-right: 4px; padding: 0; border: 0; border-radius: var(--atlas-radius, 4px); background: transparent; color: var(--ac-muted, #64748b); cursor: pointer; }
-      .atlas-desktop-tab-close:hover { background: var(--ac-nav-hover, #f1f5f9); color: var(--ac-ink, #0f172a); }
-      .atlas-desktop-tab-close svg { width: 13px; height: 13px; }
-      .atlas-desktop-chrome-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; height: 100%; margin-left: 8px; padding-left: 8px; border-left: 1px solid var(--ac-line, #e8eaef); }
-      .atlas-desktop-chrome-action { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; min-width: 28px; padding: 0 6px; border: 1px solid transparent; border-radius: var(--atlas-radius, 4px); background: transparent; color: var(--ac-muted, #64748b); cursor: pointer; font: 600 12px/1 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); white-space: nowrap; }
-      .atlas-desktop-chrome-action svg { width: 15px; height: 15px; flex: 0 0 auto; }
-      .atlas-desktop-chrome-action:hover, .atlas-desktop-chrome-action[aria-expanded="true"] { background: var(--ac-nav-hover, #f1f5f9); color: var(--ac-ink, #0f172a); }
-      .atlas-desktop-tab-label:focus-visible, .atlas-desktop-tab-close:focus-visible, .atlas-desktop-chrome-action:focus-visible, .atlas-desktop-chrome-menu button:focus-visible { outline: 2px solid var(--ac-ring, rgba(37, 99, 235, .35)); outline-offset: -2px; }
-      .atlas-desktop-avatar { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 20px; height: 20px; border-radius: 999px; background: var(--ac-nav-hover, #f1f5f9); color: var(--ac-ink, #0f172a); font: 700 10px/1 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); letter-spacing: 0; }
-      .atlas-desktop-avatar--lg { width: 30px; height: 30px; font-size: 11px; }
-      .atlas-desktop-profile-label { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .atlas-desktop-chrome-menu { position: fixed; top: calc(var(--atlas-desktop-chrome-height, 40px) + 4px); right: 10px; z-index: 2147483001; display: none; min-width: 224px; padding: 6px; border: 1px solid var(--ac-line, #e8eaef); border-radius: var(--atlas-radius-lg, 8px); background: var(--ac-paper, #ffffff); color: var(--ac-ink, #0f172a); box-shadow: var(--ac-shadow, 0 1px 2px rgba(15, 23, 42, .04)); font: 13px/1.35 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); }
-      .atlas-desktop-chrome-menu.open { display: block; }
-      .atlas-desktop-chrome-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 8px; border: 0; border-radius: var(--atlas-radius, 4px); background: transparent; color: var(--ac-ink, #0f172a); text-align: left; cursor: pointer; font: 500 13px/1.35 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); }
-      .atlas-desktop-chrome-menu button:hover { background: var(--ac-nav-hover, #f1f5f9); }
-      .atlas-desktop-chrome-menu button svg { width: 15px; height: 15px; flex: 0 0 auto; color: var(--ac-muted, #64748b); }
-      .atlas-desktop-chrome-divider { height: 1px; margin: 5px 4px; background: var(--ac-line, #e8eaef); }
-      #atlas-desktop-profile-menu { right: 10px; }
-      #atlas-desktop-profile-header { display: flex; align-items: center; gap: 9px; padding: 7px 8px 9px; margin-bottom: 4px; border-bottom: 1px solid var(--ac-line, #e8eaef); }
-      #atlas-desktop-profile-identity { min-width: 0; }
-      #atlas-desktop-profile-name { color: var(--ac-ink, #0f172a); font-weight: 650; overflow-wrap: anywhere; }
-      #atlas-desktop-profile-role { margin-top: 1px; color: var(--ac-muted, #64748b); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
-      #atlas-desktop-settings { color: var(--ac-ink, #0f172a); background: var(--ac-paper, #ffffff); border: 1px solid var(--ac-line, #e8eaef); border-radius: var(--atlas-radius-lg, 8px); padding: 18px 20px; margin: 20px 0; font: 13px/1.5 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); box-shadow: var(--ac-shadow, 0 1px 2px rgba(15, 23, 42, .04)); }
-      #atlas-desktop-settings h3 { margin: 0 0 4px; font-size: 16px; font-weight: 650; color: var(--ac-ink, #0f172a); }
-      #atlas-desktop-settings .atlas-desktop-settings-row { display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 10px 0; border-top: 1px solid var(--ac-line, #e8eaef); }
-      #atlas-desktop-settings label.atlas-desktop-settings-toggle { display: flex; align-items: flex-start; gap: 9px; width: 100%; cursor: pointer; }
-      #atlas-desktop-settings input[type="checkbox"] { margin-top: 3px; accent-color: var(--ac-primary, #0a0a0a); }
-      #atlas-desktop-settings .atlas-desktop-settings-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-      #atlas-desktop-settings .atlas-desktop-settings-actions button { min-height: 32px; padding: 7px 12px; border: 1px solid var(--ac-line, #e8eaef); border-radius: 999px; background: var(--ac-paper, #ffffff); color: var(--ac-ink, #0f172a); cursor: pointer; font: 600 12px/1.2 var(--atlas-sans, "Mona Sans", "DM Sans", system-ui, sans-serif); }
-      #atlas-desktop-settings .atlas-desktop-settings-actions button:hover { background: var(--ac-nav-hover, #f1f5f9); }
-      #atlas-desktop-settings button:disabled { opacity: .5; cursor: default; }
-      #atlas-desktop-settings .atlas-desktop-settings-status { min-height: 21px; margin: 4px 0 2px; color: var(--ac-muted, #64748b); }
-    `;
-    document.head.appendChild(style);
-    bar = document.createElement("div");
-    bar.id = "atlas-desktop-tabs";
-    bar.setAttribute("role", "navigation");
-    bar.setAttribute("aria-label", "Onglets du bureau");
-    tabList = document.createElement("div");
-    tabList.id = "atlas-desktop-tab-list";
-    tabList.setAttribute("role", "tablist");
-    tabList.setAttribute("aria-label", "Onglets ouverts");
-    bar.appendChild(tabList);
-    const actionList = document.createElement("div");
-    actionList.className = "atlas-desktop-chrome-actions";
-    actionList.setAttribute("role", "toolbar");
-    actionList.setAttribute("aria-label", "Actions rapides du bureau");
-    actionList.appendChild(button("", "Nouvel onglet", () => {
-      tabs.push({ path: "/", title: tabRouteTitle("/") });
-      active = tabs.length - 1;
-      closeMenus();
-      navigate("/");
-      renderChrome();
-    }, "atlas-desktop-chrome-action", "plus"));
-    actionList.appendChild(button("", "Accueil", () => navigate("/"), "atlas-desktop-chrome-action", "home"));
-    actionList.appendChild(button("", "Réglages", () => navigate("/settings"), "atlas-desktop-chrome-action", "settings"));
-    actionList.appendChild(button("", "Recharger", () => location.reload(), "atlas-desktop-chrome-action", "refresh"));
-    overflowTrigger = button("", "Actions rapides", (event) => {
-      event.stopPropagation();
-      const wasOpen = overflowMenu.classList.contains("open");
-      closeMenus();
-      if (!wasOpen) {
-        overflowMenu.classList.add("open");
-        overflowTrigger.setAttribute("aria-expanded", "true");
-      }
-    }, "atlas-desktop-chrome-action", "more");
-    overflowTrigger.setAttribute("aria-haspopup", "menu");
-    overflowTrigger.setAttribute("aria-expanded", "false");
-    overflowTrigger.setAttribute("aria-controls", "atlas-desktop-overflow-menu");
-    actionList.appendChild(overflowTrigger);
-    profileTrigger = button("", "Compte et session", (event) => {
-      event.stopPropagation();
-      const wasOpen = profileMenu.classList.contains("open");
-      closeMenus();
-      if (!wasOpen) {
-        profileMenu.classList.add("open");
-        profileTrigger.setAttribute("aria-expanded", "true");
-      }
-    }, "atlas-desktop-chrome-action atlas-desktop-profile-trigger");
-    profileTrigger.setAttribute("aria-haspopup", "menu");
-    profileTrigger.setAttribute("aria-expanded", "false");
-    profileTrigger.setAttribute("aria-controls", "atlas-desktop-profile-menu");
-    const avatar = document.createElement("span");
-    avatar.id = "atlas-desktop-profile-avatar";
-    avatar.className = "atlas-desktop-avatar";
-    avatar.setAttribute("aria-hidden", "true");
-    const chip = document.createElement("span");
-    chip.id = "atlas-desktop-profile-chip";
-    chip.className = "atlas-desktop-profile-label";
-    profileTrigger.append(avatar, chip);
-    actionList.appendChild(profileTrigger);
-    bar.appendChild(actionList);
-    document.body.appendChild(bar);
-
-    overflowMenu = document.createElement("div");
-    overflowMenu.id = "atlas-desktop-overflow-menu";
-    overflowMenu.className = "atlas-desktop-chrome-menu";
-    overflowMenu.setAttribute("role", "menu");
-    overflowMenu.setAttribute("aria-label", "Actions rapides");
-    overflowMenu.appendChild(button("Nouvel onglet au tableau de bord", "Nouvel onglet", () => { tabs.push({ path: "/", title: "Tableau de bord" }); active = tabs.length - 1; closeMenus(); navigate("/"); renderChrome(); }, "atlas-desktop-menu-item", "plus"));
-    overflowMenu.appendChild(button("Réinitialiser les onglets", "Réinitialiser les onglets", () => { tabs.splice(0, tabs.length, { path: route(), title: tabRouteTitle(route()) }); active = 0; closeMenus(); renderChrome(); }, "atlas-desktop-menu-item", "refresh"));
-    overflowMenu.appendChild(button("Paramètres du bureau", "Paramètres du bureau", () => { closeMenus(); navigate("/settings"); }, "atlas-desktop-menu-item", "settings"));
-    const overflowDivider = document.createElement("div");
-    overflowDivider.className = "atlas-desktop-chrome-divider";
-    overflowMenu.appendChild(overflowDivider);
-    overflowMenu.appendChild(button("Recharger la fenêtre", "Recharger", () => location.reload(), "atlas-desktop-menu-item", "refresh"));
-    overflowMenu.querySelectorAll("button").forEach((item) => item.setAttribute("role", "menuitem"));
-    document.body.appendChild(overflowMenu);
-
-    profileMenu = document.createElement("div");
-    profileMenu.id = "atlas-desktop-profile-menu";
-    profileMenu.className = "atlas-desktop-chrome-menu";
-    profileMenu.setAttribute("role", "menu");
-    profileMenu.setAttribute("aria-label", "Compte et session");
-    const profileHeader = document.createElement("div");
-    profileHeader.id = "atlas-desktop-profile-header";
-    const menuAvatar = document.createElement("span");
-    menuAvatar.id = "atlas-desktop-profile-avatar-menu";
-    menuAvatar.className = "atlas-desktop-avatar atlas-desktop-avatar--lg";
-    menuAvatar.setAttribute("aria-hidden", "true");
-    const identity = document.createElement("div");
-    identity.id = "atlas-desktop-profile-identity";
-    const name = document.createElement("div");
-    name.id = "atlas-desktop-profile-name";
-    const role = document.createElement("div");
-    role.id = "atlas-desktop-profile-role";
-    identity.append(name, role);
-    profileHeader.append(menuAvatar, identity);
-    profileMenu.appendChild(profileHeader);
-    profileMenu.appendChild(button("Ouvrir les réglages", "Ouvrir les réglages", () => { closeMenus(); navigate("/settings"); }, "atlas-desktop-menu-item", "settings"));
-    const profileDivider = document.createElement("div");
-    profileDivider.className = "atlas-desktop-chrome-divider";
-    profileMenu.appendChild(profileDivider);
-    profileMenu.appendChild(button("Fermer la session", "Fermer la session", () => {
-      closeMenus();
-      const menuButton = document.querySelector(".ac-topbar-user-btn");
-      if (!menuButton) { location.assign("/login"); return; }
-      menuButton.click();
-      window.setTimeout(() => {
-        const logout = document.querySelector(".ac-user-dropdown-logout");
-        if (logout) logout.click();
-        window.setTimeout(() => document.querySelector(".ac-confirm-ok")?.click(), 90);
-      }, 90);
-    }, "atlas-desktop-menu-item", "logout"));
-    profileMenu.querySelectorAll("button").forEach((item) => item.setAttribute("role", "menuitem"));
-    document.body.appendChild(profileMenu);
-    document.addEventListener("click", closeMenus);
-    document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenus(); });
-  }
-
-  function settingsEl(tag, attrs, text) {
-    const element = document.createElement(tag);
-    for (const [key, value] of Object.entries(attrs || {})) element.setAttribute(key, value);
-    if (text !== undefined) element.textContent = text;
-    return element;
-  }
-  function buildSettingsPanel() {
-    const panel = document.createElement("section");
-    panel.id = "atlas-desktop-settings";
-    panel.setAttribute("data-settings-anchor", "atlas-desktop-updates");
-    panel.appendChild(settingsEl("h3", {}, "Atlas Desktop · mises à jour et démarrage"));
-    const status = settingsEl("p", { class: "atlas-desktop-settings-status", role: "status" }, "Chargement de l’état local…");
-    panel.appendChild(status);
-    const actions = settingsEl("div", { class: "atlas-desktop-settings-actions" });
-    const check = settingsEl("button", { type: "button", id: "atlas-desktop-check-update" }, "Vérifier les mises à jour");
-    const install = settingsEl("button", { type: "button", id: "atlas-desktop-install-update" }, "Installer la mise à jour (silencieux)");
-    const refresh = settingsEl("button", { type: "button", id: "atlas-desktop-refresh-settings" }, "Actualiser");
-    actions.append(check, install, refresh);
-    panel.appendChild(actions);
-    const autoDownload = settingsEl("input", { type: "checkbox", id: "atlas-desktop-auto-download" });
-    const autoDownloadRow = settingsEl("label", { class: "atlas-desktop-settings-toggle" });
-    autoDownloadRow.append(autoDownload, settingsEl("span", {}, "Télécharger automatiquement les mises à jour disponibles en arrière-plan"));
-    const autoSilent = settingsEl("input", { type: "checkbox", id: "atlas-desktop-auto-silent" });
-    const autoSilentRow = settingsEl("label", { class: "atlas-desktop-settings-toggle" });
-    autoSilentRow.append(autoSilent, settingsEl("span", {}, "Installer automatiquement les mises à jour en silence et redémarrer (mises à jour automatiques)"));
-    const autostart = settingsEl("input", { type: "checkbox", id: "atlas-desktop-autostart" });
-    const autostartRow = settingsEl("label", { class: "atlas-desktop-settings-toggle" });
-    autostartRow.append(autostart, settingsEl("span", {}, "Démarrer Atlas Commerce à l’ouverture de session (démarrage automatique)"));
-    for (const row of [autoDownloadRow, autoSilentRow, autostartRow]) {
-      const wrap = settingsEl("div", { class: "atlas-desktop-settings-row" });
-      wrap.appendChild(row);
-      panel.appendChild(wrap);
-    }
-    const act = async (work) => {
-      if (!window.atlasDesktop) return;
-      try { applySettings(await work()); }
-      catch (error) { status.textContent = "Action bureau indisponible : " + String(error?.message || error); }
-    };
-    const snapshot = (value) => {
-      if (!value || typeof value !== "object") return null;
-      return value;
-    };
-    const applySettings = (value) => {
-      const state = snapshot(value);
-      if (!state) return;
-      const phases = { idle: "Prêt", checking: "Recherche en cours…", available: "Mise à jour disponible", downloading: "Téléchargement…", ready: "Téléchargée", installing: "Installation silencieuse…", up_to_date: "À jour", error: "Erreur" };
-      let text = phases[state.phase] || state.phase;
-      if (state.phase === "downloading" && state.progressTotal) text += " " + Math.min(100, Math.round(100 * state.progressReceived / state.progressTotal)) + "%";
-      if (state.availableVersion && !state.downloadedVersion) text += " · v" + state.availableVersion;
-      if (state.downloadedVersion) text += " · v" + state.downloadedVersion;
-      if (state.message) text += " — " + state.message;
-      status.textContent = text;
-      autoDownload.checked = !!state.autoDownload;
-      autoSilent.checked = !!state.autoSilent;
-      autostart.checked = !!state.autostart;
-      check.disabled = !state.canCheck;
-      install.disabled = !state.canInstall;
-      panel.dataset.version = state.currentVersion || "";
-      panel.dataset.phase = state.phase || "";
-      autostart.title = "État plateforme : " + (state.autostartState || "inconnu");
-    };
-    const refreshState = async () => {
-      try { applySettings(await window.atlasDesktop.getDesktopSettings()); }
-      catch (error) { status.textContent = String(error?.message || error); }
-    };
-    check.addEventListener("click", () => { void act(() => window.atlasDesktop.checkForUpdate()); });
-    install.addEventListener("click", () => { void act(() => window.atlasDesktop.installUpdate()); });
-    refresh.addEventListener("click", () => { void refreshState(); });
-    autoDownload.addEventListener("change", () => { void act(() => window.atlasDesktop.setAutoDownload(autoDownload.checked)); });
-    autoSilent.addEventListener("change", () => { void act(() => window.atlasDesktop.setAutoSilent(autoSilent.checked)); });
-    autostart.addEventListener("change", () => { void act(() => window.atlasDesktop.setAutostart(autostart.checked)); });
-    panel.__atlasRefresh = refreshState;
-    return panel;
-  }
-  function ensureSettingsPanel() {
-    if (onLoginRoute() || !location.pathname.startsWith("/settings")) {
-      settingsPanel?.remove();
-      return;
-    }
-    if (!settingsPanel) settingsPanel = buildSettingsPanel();
-    const host = document.querySelector(".content") || document.querySelector("main") || document.getElementById("root") || document.body;
-    if (host && settingsPanel.parentElement !== host) host.appendChild(settingsPanel);
-    if (!settingsTimer) {
-      settingsTimer = window.setInterval(() => {
-        if (settingsPanel?.isConnected) void settingsPanel.__atlasRefresh?.();
-      }, 900);
-    }
-    void settingsPanel.__atlasRefresh?.();
-  }
-  const scheduleChrome = () => {
-    if (renderQueued) return;
-    renderQueued = true;
-    window.requestAnimationFrame(() => { renderQueued = false; renderChrome(); ensureSettingsPanel(); });
-  };
-  const boot = () => {
-    buildChrome();
-    syncRoute();
-    new MutationObserver(scheduleChrome).observe(document.body, { childList: true, subtree: true });
-    window.addEventListener("load", scheduleChrome);
-  };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
-  else boot();
-})();
-"##;
-
+/// Non-secret route/theme/profile reporter. Visual chrome is native Rust.
+const SHELL_STATE_SCRIPT: &str = include_str!("shell_state.js");
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
 /// trip. The title is the only signal read by Rust; no credential is involved.
@@ -677,73 +299,7 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     }
     if (Object.prototype.hasOwnProperty.call(authenticated, "token")) throw new Error("token_exposed_to_frontend");
     assertNoTokenStorage();
-    const desktopTabs = document.querySelector("#atlas-desktop-tabs");
-    if (!desktopTabs || desktopTabs.hidden || !desktopTabs.querySelector(".atlas-desktop-tab")) throw new Error("desktop_tab_strip_missing");
-    const routeBeforeTabs = location.pathname + location.search;
-    desktopTabs.querySelector('button[aria-label="Nouvel onglet"]')?.click();
-    await waitFor(() => document.querySelectorAll(".atlas-desktop-tab").length === 2, 2500, "desktop_new_tab");
-    document.querySelector(".atlas-desktop-tab:last-child .atlas-desktop-tab-close")?.click();
-    await waitFor(() => document.querySelectorAll(".atlas-desktop-tab").length === 1, 2500, "desktop_close_tab");
-    await waitFor(() => location.pathname + location.search === routeBeforeTabs, 4000, "desktop_tab_restore_route");
-    const rootEl = document.documentElement;
-    const previousTheme = rootEl.getAttribute("data-theme");
-    const overflowMenuEl = document.querySelector("#atlas-desktop-overflow-menu");
-    const chromeTransition = desktopTabs.style.getPropertyValue("transition");
-    const chromeTransitionPriority = desktopTabs.style.getPropertyPriority("transition");
-    const menuTransition = overflowMenuEl.style.getPropertyValue("transition");
-    const menuTransitionPriority = overflowMenuEl.style.getPropertyPriority("transition");
-    desktopTabs.style.setProperty("transition", "none", "important");
-    overflowMenuEl.style.setProperty("transition", "none", "important");
-    const rgbParts = (color) => {
-      const parts = String(color).match(/[\d.]+/g);
-      if (!parts || parts.length < 3) throw new Error("desktop_color_unparsable|" + color);
-      return parts.slice(0, 3).map(Number);
-    };
-    const luminance = (color) => {
-      const channels = rgbParts(color).map((value) => {
-        const channel = value / 255;
-        return channel <= 0.04045 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4);
-      });
-      return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
-    };
-    const contrast = (first, second) => {
-      const a = luminance(first), b = luminance(second);
-      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-    };
-    for (const theme of ["light", "dark"]) {
-      rootEl.setAttribute("data-theme", theme);
-      await sleep(40);
-      const probe = document.createElement("span");
-      probe.setAttribute("aria-hidden", "true");
-      probe.style.cssText = "position:fixed;left:-9999px;top:0;visibility:hidden;transition:none!important;background-color:var(--ac-paper);color:var(--ac-ink);border:1px solid var(--ac-line);";
-      document.body.appendChild(probe);
-      const probeStyle = getComputedStyle(probe);
-      const expected = { paper: probeStyle.backgroundColor, ink: probeStyle.color, line: probeStyle.borderTopColor };
-      probe.remove();
-      const barStyle = getComputedStyle(desktopTabs);
-      const menuStyle = getComputedStyle(overflowMenuEl);
-      const detail = "|" + expected.paper + "|" + expected.ink + "|" + expected.line + "|" + barStyle.backgroundColor + "|" + barStyle.color + "|" + barStyle.borderBottomColor + "|" + menuStyle.backgroundColor + "|" + menuStyle.color + "|" + menuStyle.borderTopColor;
-      if (barStyle.backgroundColor !== expected.paper || barStyle.color !== expected.ink || barStyle.borderBottomColor !== expected.line) throw new Error("desktop_chrome_tokens_" + theme + detail);
-      if (menuStyle.backgroundColor !== expected.paper || menuStyle.color !== expected.ink || menuStyle.borderTopColor !== expected.line) throw new Error("desktop_menu_tokens_" + theme + detail);
-      if ((barStyle.backdropFilter && barStyle.backdropFilter !== "none") || (menuStyle.backdropFilter && menuStyle.backdropFilter !== "none")) throw new Error("desktop_chrome_glass_" + theme);
-      if (contrast(expected.ink, expected.paper) < 4.5) throw new Error("desktop_chrome_contrast_" + theme);
-      if (theme === "light" && luminance(expected.paper) < 0.8) throw new Error("desktop_chrome_not_light");
-      if (theme === "dark" && luminance(expected.paper) > 0.1) throw new Error("desktop_chrome_not_dark");
-    }
-    desktopTabs.style.setProperty("transition", chromeTransition, chromeTransitionPriority);
-    overflowMenuEl.style.setProperty("transition", menuTransition, menuTransitionPriority);
-    if (previousTheme === null) rootEl.removeAttribute("data-theme"); else rootEl.setAttribute("data-theme", previousTheme);
-    const overflowButton = desktopTabs.querySelector('button[aria-label="Actions rapides"]');
-    const profileButton = desktopTabs.querySelector('button[aria-label="Compte et session"]');
-    overflowButton?.click();
-    await waitFor(() => overflowButton?.getAttribute("aria-expanded") === "true" && getComputedStyle(document.querySelector("#atlas-desktop-overflow-menu")).display !== "none", 2500, "desktop_overflow_open");
-    document.body.click();
-    await waitFor(() => overflowButton?.getAttribute("aria-expanded") === "false", 2500, "desktop_overflow_close");
-    profileButton?.click();
-    await waitFor(() => profileButton?.getAttribute("aria-expanded") === "true" && getComputedStyle(document.querySelector("#atlas-desktop-profile-menu")).display !== "none", 2500, "desktop_profile_open");
-    if (!document.querySelector("#atlas-desktop-profile-name")?.textContent?.trim()) throw new Error("desktop_profile_identity_missing");
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    await waitFor(() => profileButton?.getAttribute("aria-expanded") === "false", 2500, "desktop_profile_close");
+    if (document.querySelector("#atlas-desktop-tabs, #atlas-desktop-settings, .atlas-desktop-chrome-menu")) throw new Error("js_chrome_still_injected");
     const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
     if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
     const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
@@ -755,14 +311,6 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     const autoDownloadOff = await window.atlasDesktop.setAutoDownload(false);
     if (autoDownloadOff?.autoDownload) throw new Error("desktop_auto_download_off_failed");
     if (!window.atlasDesktop.getDesktopSettings || !window.atlasDesktop.checkForUpdate || !window.atlasDesktop.installUpdate) throw new Error("desktop_update_actions_missing");
-    desktopTabs.querySelector('button[aria-label="Réglages"]')?.click();
-    const desktopSettingsPanel = await waitFor(() => document.querySelector("#atlas-desktop-settings"), 8000, "desktop_settings_panel");
-    await waitFor(() => !!desktopSettingsPanel.dataset.version, 6000, "desktop_settings_panel_ready");
-    if (desktopSettingsPanel.dataset.version !== initialDesktopSettings.currentVersion) throw new Error("desktop_settings_panel_version_mismatch");
-    if (!desktopSettingsPanel.querySelector("#atlas-desktop-auto-silent") || !desktopSettingsPanel.querySelector("#atlas-desktop-autostart")) throw new Error("desktop_settings_controls_missing");
-    window.history.pushState(null, "", routeBeforeTabs);
-    window.dispatchEvent(new PopStateEvent("popstate"));
-    await waitFor(() => location.pathname + location.search === routeBeforeTabs, 8000, "desktop_leave_settings");
     const errorViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/error", method: "GET" });
     if (errorViaApi?.status !== 422 || errorViaApi?.body?.code !== "VALIDATION_TEST") throw new Error("api_error_status_not_forwarded");
     if (JSON.stringify(errorViaApi).includes("must-not-leak")) throw new Error("api_error_token_not_redacted");
@@ -918,6 +466,15 @@ fn asset_response(
 /// Upper bound enforced by the worker for every IPC request.
 pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const DESKTOP_SETTINGS_PATH: &str = "/__atlas/settings";
+const SHELL_STATE_PATH: &str = "/__atlas/shell-state";
+
+fn startup_path(authenticated: bool) -> &'static str {
+    if authenticated {
+        "/dashboard"
+    } else {
+        "/login"
+    }
+}
 
 fn encode_response(response: Response) -> HttpResponse<Cow<'static, [u8]>> {
     match response.to_json() {
@@ -1031,6 +588,132 @@ fn api_proxy_binary_unsupported() -> HttpResponse<Cow<'static, [u8]>> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn webview_bounds(window: &tao::window::Window, chrome_visible: bool) -> Rect {
+    let size = window.inner_size();
+    let scale = window.scale_factor().max(0.5);
+    let top = if chrome_visible {
+        TOOLBAR_HEIGHT_LOGICAL
+    } else {
+        0.0
+    };
+    let width = (size.width as f64 / scale).max(1.0);
+    let height = (size.height as f64 / scale - top).max(1.0);
+    Rect {
+        position: LogicalPosition::new(0.0, top).into(),
+        size: LogicalSize::new(width, height).into(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_webview_layout(webview: &wry::WebView, shell: &NativeShell, window: &tao::window::Window) {
+    let size = window.inner_size();
+    shell.resize(size.width as i32, size.height as i32, window.scale_factor());
+    let _ = webview.set_bounds(webview_bounds(window, shell.visible()));
+}
+
+#[cfg(target_os = "windows")]
+fn navigate_webview(webview: &wry::WebView, path: &str) {
+    let path = serde_json::to_string(path).unwrap_or_else(|_| "\"/dashboard\"".to_owned());
+    let js = format!(
+        "(() => {{ const target = {path}; if (location.pathname + location.search !== target) {{ window.history.pushState(null, '', target); window.dispatchEvent(new PopStateEvent('popstate')); }} }})();"
+    );
+    let _ = webview.evaluate_script(&js);
+}
+
+#[cfg(target_os = "windows")]
+fn reload_webview(webview: &wry::WebView) {
+    let _ = webview.evaluate_script("window.location.reload();");
+}
+
+#[cfg(target_os = "windows")]
+fn logout_webview(webview: &wry::WebView) {
+    let _ = webview.evaluate_script(
+        "(() => { const done = () => window.location.assign('/login'); try { Promise.resolve(window.atlasDesktop?.logout()).then(done, done); } catch { done(); } })();",
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn should_route_to_dashboard(status: &ShellStatus) -> bool {
+    if !status.authenticated {
+        return false;
+    }
+    let path = status.path.split('?').next().unwrap_or("/");
+    matches!(path, "" | "/" | "/welcome" | "/home" | "/landing")
+}
+
+#[cfg(target_os = "windows")]
+fn handle_native_menu(
+    result: ShellMenuResult,
+    webview: &wry::WebView,
+    shell: &NativeShell,
+    settings: &DesktopSettings,
+) {
+    match result {
+        ShellMenuResult::NewTab => {
+            let path = shell.new_tab();
+            navigate_webview(webview, &path);
+        }
+        ShellMenuResult::ResetTabs => shell.reset_tabs(),
+        ShellMenuResult::Navigate(path) => navigate_webview(webview, &path),
+        ShellMenuResult::Reload => reload_webview(webview),
+        ShellMenuResult::CheckForUpdate => {
+            let _ = settings.execute(DesktopSettingsCommand::CheckForUpdate);
+        }
+        ShellMenuResult::InstallUpdate => {
+            let _ = settings.execute(DesktopSettingsCommand::InstallUpdate);
+        }
+        ShellMenuResult::SetAutoDownload(enabled) => {
+            let _ = settings.execute(DesktopSettingsCommand::SetAutoDownload { enabled });
+        }
+        ShellMenuResult::SetAutoSilent(enabled) => {
+            let _ = settings.execute(DesktopSettingsCommand::SetAutoSilent { enabled });
+        }
+        ShellMenuResult::SetAutostart(enabled) => {
+            let _ = settings.execute(DesktopSettingsCommand::SetAutostart { enabled });
+        }
+        ShellMenuResult::Logout => logout_webview(webview),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn handle_native_action(
+    action: ShellAction,
+    webview: &wry::WebView,
+    shell: &NativeShell,
+    settings: &DesktopSettings,
+) {
+    match action {
+        ShellAction::NewTab => {
+            let path = shell.new_tab();
+            navigate_webview(webview, &path);
+        }
+        ShellAction::ActivateTab(index) => {
+            if let Some(path) = shell.activate_tab(index) {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellAction::CloseTab(index) => {
+            if let Some(path) = shell.close_tab(index) {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellAction::Navigate(path) => navigate_webview(webview, &path),
+        ShellAction::Reload => reload_webview(webview),
+        ShellAction::OpenOverflow => {
+            if let Some(result) = shell.open_overflow_menu() {
+                handle_native_menu(result, webview, shell, settings);
+            }
+        }
+        ShellAction::OpenProfile => {
+            let snapshot = settings.view();
+            if let Some(result) = shell.open_profile_menu(&snapshot) {
+                handle_native_menu(result, webview, shell, settings);
+            }
+        }
+    }
+}
+
 /// Run the local WebView shell until its window is closed.
 ///
 /// # Errors
@@ -1061,7 +744,32 @@ pub fn run_with_bridge(
     extra_smoke_script: Option<&str>,
 ) -> Result<(), String> {
     let bundle = Arc::new(WebBundle::open(dist).map_err(|error| error.to_string())?);
-    let bootstrap = serde_json::to_string(&bridge.session_projection())
+    let bootstrap_projection = bridge.session_projection();
+    let (initial_path, _initial_name, _initial_role, _initial_authenticated) =
+        match &bootstrap_projection {
+            SessionState::Authenticated {
+                username,
+                role,
+                display_name,
+                ..
+            } => (
+                startup_path(true).to_owned(),
+                if display_name.trim().is_empty() {
+                    username.clone()
+                } else {
+                    display_name.clone()
+                },
+                role.clone(),
+                true,
+            ),
+            SessionState::Anonymous => (
+                startup_path(false).to_owned(),
+                String::new(),
+                String::new(),
+                false,
+            ),
+        };
+    let bootstrap = serde_json::to_string(&bootstrap_projection)
         .unwrap_or_else(|_| r#"{"state":"anonymous"}"#.to_owned());
     let ipc = IpcDispatcher::spawn(Arc::clone(&bridge), IPC_REQUEST_TIMEOUT);
     let api_proxy = ApiProxyDispatcher::spawn(bridge, IPC_REQUEST_TIMEOUT);
@@ -1094,10 +802,46 @@ pub fn run_with_bridge(
         .build(&event_loop)
         .map_err(|error| format!("window unavailable: {error}"))?;
 
+    #[cfg(target_os = "windows")]
+    let (shell_tx, shell_rx) = mpsc::channel::<ShellEvent>();
+    #[cfg(target_os = "windows")]
+    let shell_tx_for_protocol = shell_tx.clone();
+    #[cfg(target_os = "windows")]
+    let native_shell = {
+        let initial_model = ShellModel::new(ShellStatus {
+            path: initial_path.clone(),
+            theme: "light".to_owned(),
+            name: _initial_name.clone(),
+            role: _initial_role.clone(),
+            authenticated: _initial_authenticated,
+        });
+        let initial_size = window.inner_size();
+        NativeShell::create(
+            window.hwnd(),
+            initial_model,
+            initial_size.width as i32,
+            initial_size.height as i32,
+            window.scale_factor(),
+            shell_tx,
+            loop_proxy.clone(),
+        )
+        .map_err(|error| format!("native shell unavailable: {error}"))?
+    };
+    #[cfg(target_os = "windows")]
+    let protocol_wake = loop_proxy.clone();
+    #[cfg(target_os = "windows")]
+    if smoke_test {
+        eprintln!(
+            "native shell created: visible={} tabs={}",
+            native_shell.visible(),
+            native_shell.tab_count()
+        );
+    }
+
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
     let base_script = format!(
-        "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{DESKTOP_CHROME_SCRIPT}"
+        "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
     );
     let script = match (smoke_test, extra_smoke_script) {
         (_, Some(extra)) => format!("{base_script}\n{extra}"),
@@ -1204,6 +948,29 @@ pub fn run_with_bridge(
                 });
                 return;
             }
+            if request.uri().path() == SHELL_STATE_PATH {
+                if *request.method() != Method::POST {
+                    responder.respond(json_error(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        br#"{"error":"method_not_allowed"}"#,
+                    ));
+                    return;
+                }
+                if request.body().len() > 8 * 1024 {
+                    responder.respond(json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        br#"{"error":"request_too_large"}"#,
+                    ));
+                    return;
+                }
+                #[cfg(target_os = "windows")]
+                if let Ok(status) = serde_json::from_slice::<ShellStatus>(request.body()) {
+                    let _ = shell_tx_for_protocol.send(ShellEvent::Status(status));
+                    let _ = protocol_wake.send_event(());
+                }
+                responder.respond(response_json(b"{}".to_vec()));
+                return;
+            }
             if request.uri().path() == DESKTOP_SETTINGS_PATH {
                 if *request.method() != Method::POST {
                     responder.respond(json_error(
@@ -1288,15 +1055,17 @@ pub fn run_with_bridge(
             let path = request.uri().path().to_owned();
             responder.respond(asset_response(&asset_bundle, &path, &csp_server_url));
         })
-        .with_url(if smoke_test && extra_smoke_script.is_some() {
-            "atlas://localhost/login"
+        .with_url(&if smoke_test && extra_smoke_script.is_some() {
+            "atlas://localhost/login".to_owned()
         } else {
-            "atlas://localhost/"
+            format!("atlas://localhost{initial_path}")
         });
     #[cfg(target_os = "windows")]
     {
         use wry::WebViewBuilderExtWindows;
-        builder = builder.with_https_scheme(true);
+        builder = builder
+            .with_https_scheme(true)
+            .with_bounds(webview_bounds(&window, native_shell.visible()));
     }
     if smoke_test {
         builder = builder.with_on_page_load_handler(move |event, url| {
@@ -1318,8 +1087,8 @@ pub fn run_with_bridge(
             }
         });
     }
-    let _webview = builder
-        .build(&window)
+    let webview = builder
+        .build_as_child(&window)
         .map_err(|error| format!("webview unavailable: {error}"))?;
 
     let smoke_ok_for_loop = Arc::clone(&smoke_ok);
@@ -1336,12 +1105,48 @@ pub fn run_with_bridge(
             *control_flow = ControlFlow::Exit;
             return;
         }
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            *control_flow = ControlFlow::Exit;
+        #[cfg(target_os = "windows")]
+        while let Ok(shell_event) = shell_rx.try_recv() {
+            match shell_event {
+                ShellEvent::Status(status) => {
+                    let was_visible = native_shell.visible();
+                    native_shell.update_status(status.clone());
+                    if smoke_test
+                        && (was_visible != native_shell.visible() || status.path == "/dashboard")
+                    {
+                        eprintln!(
+                            "native shell: visible={} tabs={} path={}",
+                            native_shell.visible(),
+                            native_shell.tab_count(),
+                            status.path
+                        );
+                    }
+                    sync_webview_layout(&webview, &native_shell, &window);
+                    if should_route_to_dashboard(&status) {
+                        navigate_webview(&webview, "/dashboard");
+                    }
+                }
+                ShellEvent::Action(action) => {
+                    handle_native_action(action, &webview, &native_shell, &desktop_settings);
+                    sync_webview_layout(&webview, &native_shell, &window);
+                }
+            }
+        }
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                #[cfg(target_os = "windows")]
+                sync_webview_layout(&webview, &native_shell, &window);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
         }
     });
     if smoke_test && !smoke_ok.load(Ordering::SeqCst) {
@@ -1369,20 +1174,41 @@ mod tests {
 
     #[test]
     fn desktop_chrome_exposes_tabs_and_settings_without_writing_storage() {
-        assert!(DESKTOP_CHROME_SCRIPT.contains("atlas-desktop-tabs"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("atlas-desktop-settings"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("checkForUpdate"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("setAutostart"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("Démarrer Atlas Commerce"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--ac-paper"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--ac-ink"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--ac-line"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--atlas-sans"));
-        assert!(DESKTOP_CHROME_SCRIPT.contains("var(--atlas-radius"));
-        assert!(!DESKTOP_CHROME_SCRIPT.contains("backdrop-filter"));
-        assert!(!DESKTOP_CHROME_SCRIPT.contains("#18181b"));
-        assert!(!DESKTOP_CHROME_SCRIPT.contains("setItem"));
-        assert!(!DESKTOP_CHROME_SCRIPT.contains("stock_auth_token"));
+        let native = include_str!("native_shell.rs");
+        assert!(native.contains("CreateWindowExW"));
+        assert!(native.contains("DrawTextW"));
+        assert!(native.contains("TrackPopupMenu"));
+        assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-state"));
+        assert!(!SHELL_STATE_SCRIPT.contains("createElement"));
+        assert!(!SHELL_STATE_SCRIPT.contains("appendChild"));
+        assert!(!SHELL_STATE_SCRIPT.contains("innerHTML"));
+        assert!(!SHELL_STATE_SCRIPT.contains("setItem"));
+        assert!(!SHELL_STATE_SCRIPT.contains("atlas-desktop-tabs"));
+        assert!(!BRIDGE_INIT_SCRIPT.contains("atlas-desktop-tabs"));
+    }
+
+    #[test]
+    fn startup_never_uses_the_public_landing_as_its_destination() {
+        assert_eq!(startup_path(true), "/dashboard");
+        assert_eq!(startup_path(false), "/login");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn authenticated_landing_markers_are_redirected_to_the_dashboard() {
+        let status = |path: &str, authenticated: bool| ShellStatus {
+            path: path.to_owned(),
+            theme: "dark".to_owned(),
+            name: "Owner".to_owned(),
+            role: "owner".to_owned(),
+            authenticated,
+        };
+        for path in ["/", "", "/welcome", "/home", "/landing", "/?promo=android"] {
+            assert!(should_route_to_dashboard(&status(path, true)), "{path}");
+            assert!(!should_route_to_dashboard(&status(path, false)), "{path}");
+        }
+        assert!(!should_route_to_dashboard(&status("/dashboard", true)));
+        assert!(!should_route_to_dashboard(&status("/login", true)));
     }
 
     #[test]

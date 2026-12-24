@@ -338,6 +338,17 @@ fn real_frontend_login_otp_api_logout_uses_bridge_and_proxy() {
         !output_text.contains(&expected.token),
         "raw token leaked to smoke stdout/stderr"
     );
+    #[cfg(target_os = "windows")]
+    {
+        assert!(
+            output_text.contains("native shell created: visible=false tabs=0"),
+            "native Rust toolbar was not created in the smoke window:\n{redacted}"
+        );
+        assert!(
+            output_text.contains("native shell: visible=true tabs=1 path=/dashboard"),
+            "native Rust toolbar did not follow login to the dashboard:\n{redacted}"
+        );
+    }
 
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
