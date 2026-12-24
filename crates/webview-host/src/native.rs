@@ -1,7 +1,9 @@
 //! Native WebView2 (Windows) / WKWebView (macOS) shell using Wry.
 //!
 //! The local Vite bundle is served through one custom scheme; no dev server or
-//! arbitrary file URL is used. `POST /__atlas/ipc` is the only bridge endpoint.
+//! arbitrary file URL is used. `POST /__atlas/ipc` is the typed login/session
+//! bridge; `/__atlas/api` and the same-origin `/api/` route forward HTTP
+//! requests with a token injected only inside Rust.
 //! Linux is intentionally not compiled here yet and keeps the egui fallback.
 
 use std::borrow::Cow;
@@ -10,9 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::bridge::{DesktopBridge, IpcDispatcher};
+use crate::bridge::{
+    ApiProxyCall, ApiProxyDispatcher, ApiProxyReply, ApiProxyRequest, DesktopBridge, IpcDispatcher,
+};
 use atlas_core::desktop_ipc_contract::{Response, parse_request};
-use atlas_core::web_dist::{IPC_PATH, WebBundle, WebBundleError};
+use atlas_core::web_dist::{API_PROXY_PATH, IPC_PATH, WebBundle, WebBundleError};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::run_return::EventLoopExtRunReturn;
@@ -37,12 +41,29 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
     if (!response.ok) throw new Error("desktop_ipc_unavailable");
     return await response.json();
   }
+  async function apiRequest(input) {
+    const response = await fetch("/__atlas/api", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: String(input?.path || ""),
+        method: String(input?.method || "GET"),
+        headers: input?.headers || {},
+        body: typeof input?.body === "string" ? input.body : null,
+      }),
+      signal: input?.signal,
+    });
+    if (!response.ok) throw new Error("desktop_api_unavailable");
+    return await response.json();
+  }
   window.atlasDesktop = Object.freeze({
     getCapabilities: () => request("get_capabilities", {}),
     login: (username, password) => request("login", { username, password }),
     verifyOtp: (code) => request("verify_otp", { code }),
     getSessionStatus: () => request("get_session_status", {}),
     logout: () => request("logout", {}),
+    apiRequest,
   });
 })();
 "#;
@@ -83,71 +104,125 @@ const SMOKE_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Appended only to the opt-in `--smoke-auth` harness. It exercises the same
-/// `window.atlasDesktop` surface the frontend adapter will use, without
-/// touching the production session vault.
-const SMOKE_AUTH_SCRIPT: &str = r#"
+/// Appended only to the opt-in `--smoke-auth` harness. It drives the real
+/// bundled login form, OTP form and logout menu through the frontend's
+/// desktop adapter (never by calling the login/verify bridge directly). The
+/// runtime values stay in the WebView only and the host uses an in-memory vault.
+const SMOKE_AUTH_SCRIPT: &str = r##"
 (() => {
   const fail = (stage, detail) => {
     document.title = "ATLAS_WEBVIEW_SMOKE_FAIL|" + stage + "|" + String(detail || "").slice(0, 400);
   };
   window.addEventListener("error", (event) => fail("window-error", event.message));
-  window.addEventListener("unhandledrejection", (event) => fail("rejection", event.reason));
-  setTimeout(() => fail("timeout", "authenticated probe did not finish"), 45000);
-  window.addEventListener("load", () => {
-    const deadline = Date.now() + 20000;
-    const config = window.__atlasSmokeAuth;
-    const hasSecret = (text) => text.includes(config.password) || text.includes(config.otp);
-    const run = async () => {
-      while ((document.getElementById("root")?.childElementCount ?? 0) === 0) {
-        if (Date.now() >= deadline) throw new Error("root_not_rendered");
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-      if (!config?.username || !config?.password || !config?.otp) throw new Error("missing_smoke_args");
-      const caps = await window.atlasDesktop.getCapabilities();
-      if (!(caps?.capabilities?.login && caps?.capabilities?.verify_otp && caps?.capabilities?.logout && caps?.capabilities?.session_status)) {
-        throw new Error("capabilities_not_wired");
-      }
-      const before = await window.atlasDesktop.getSessionStatus();
-      if (before?.status !== "ok" || before?.session?.state !== "anonymous") throw new Error("initial_session_not_anonymous");
-      const loginPromise = window.atlasDesktop.login(config.username, config.password);
-      await new Promise((resolve) => setTimeout(resolve, 75));
-      const started = Date.now();
-      const [duringCaps, duringStatus] = await Promise.all([
-        window.atlasDesktop.getCapabilities(),
-        window.atlasDesktop.getSessionStatus(),
-      ]);
-      if (Date.now() - started > 2000) throw new Error("concurrent_calls_blocked");
-      if (duringCaps?.status !== "ok" || duringStatus?.status !== "ok" || duringStatus?.session?.state !== "anonymous") {
-        throw new Error("concurrent_status_invalid");
-      }
-      const challenge = await loginPromise;
-      if (challenge?.status !== "error" || challenge?.error !== "otp_required") {
-        throw new Error("login_not_otp_challenge_" + JSON.stringify({ status: challenge?.status, error: challenge?.error }));
-      }
-      const challengeText = JSON.stringify(challenge);
-      if (hasSecret(challengeText) || Object.prototype.hasOwnProperty.call(challenge, "token")) throw new Error("login_response_exposed_secret");
-      const verified = await window.atlasDesktop.verifyOtp(config.otp);
-      if (verified?.status !== "ok" || verified?.session?.state !== "authenticated" || verified?.session?.username !== config.username) {
-        throw new Error("otp_verify_failed_" + JSON.stringify({ status: verified?.status, error: verified?.error, state: verified?.session?.state }));
-      }
-      if (hasSecret(JSON.stringify(verified)) || Object.prototype.hasOwnProperty.call(verified, "token")) throw new Error("verify_response_exposed_secret");
-      const during = await window.atlasDesktop.getSessionStatus();
-      if (during?.status !== "ok" || during?.session?.state !== "authenticated" || Object.prototype.hasOwnProperty.call(during, "token")) {
-        throw new Error("session_status_not_authenticated");
-      }
-      const logout = await window.atlasDesktop.logout();
-      if (logout?.status !== "ok" || logout?.session?.state !== "anonymous") throw new Error("logout_failed");
-      const after = await window.atlasDesktop.getSessionStatus();
-      if (after?.status !== "ok" || after?.session?.state !== "anonymous") throw new Error("session_not_cleared");
-      const storage = JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)]);
-      if (hasSecret(storage)) throw new Error("secret_in_web_storage");
-      document.title = "ATLAS_WEBVIEW_SMOKE_OK";
+  window.addEventListener("unhandledrejection", (event) => fail("rejection", event.reason?.message || event.reason));
+  setTimeout(() => fail("timeout", "real-frontend auth probe did not finish"), 50000);
+  const config = window.__atlasSmokeAuth;
+  const phase = (() => { try { return sessionStorage.getItem("atlas-smoke-phase") || "login"; } catch { return "login"; } })();
+  const tokenWrites = [];
+  try {
+    const originalSetItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (String(key) === "stock_auth_token") tokenWrites.push("stock_auth_token");
+      return originalSetItem.call(this, key, value);
     };
-    setTimeout(() => run().catch((error) => fail("auth", error?.message || error)), 250);
+    if (phase === "login") localStorage.setItem("atlas_welcome_completed", "true");
+  } catch (error) { fail("setup", error?.message || error); }
+  const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+  const waitFor = async (read, timeout, label) => {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const value = read();
+      if (value) return value;
+      await sleep(100);
+    }
+    throw new Error("timeout_" + label);
+  };
+  const fill = (element, value) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (!setter) throw new Error("input_value_setter_unavailable");
+    setter.call(element, value);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const assertNoTokenStorage = () => {
+    if (tokenWrites.length > 0) throw new Error("stock_auth_token_written");
+    if (localStorage.getItem("stock_auth_token") !== null || sessionStorage.getItem("stock_auth_token") !== null) {
+      throw new Error("stock_auth_token_present");
+    }
+    const text = JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)]);
+    if (text.includes(config.password) || text.includes(config.otp)) throw new Error("secret_in_web_storage");
+    if (text.includes("desktop-session-managed-by-rust")) throw new Error("session_marker_in_web_storage");
+  };
+  const finishLogout = async () => {
+    const usernameInput = await waitFor(() => document.querySelector("#username"), 20000, "login_form_after_logout");
+    if (location.pathname !== "/login" || !usernameInput) throw new Error("logout_route_" + location.pathname);
+    await sleep(300);
+    const status = await window.atlasDesktop.getSessionStatus();
+    if (status?.status !== "ok" || status?.session?.state !== "anonymous") throw new Error("bridge_session_not_anonymous_after_logout");
+    if (localStorage.getItem("stock_auth_user") !== null || localStorage.getItem("stock_role") !== null) {
+      throw new Error("ui_profile_state_not_cleared");
+    }
+    assertNoTokenStorage();
+    sessionStorage.removeItem("atlas-smoke-phase");
+    document.title = "ATLAS_WEBVIEW_SMOKE_OK";
+  };
+  const runLoginFlow = async () => {
+    if (!config?.username || !config?.password || !config?.otp) throw new Error("missing_smoke_args");
+    const usernameInput = await waitFor(() => document.querySelector("#username"), 20000, "username_input");
+    const passwordInput = await waitFor(() => document.querySelector("#password"), 5000, "password_input");
+    if (usernameInput.disabled || passwordInput.disabled) throw new Error("login_input_disabled");
+    fill(usernameInput, config.username);
+    fill(passwordInput, config.password);
+    await sleep(150);
+    const form = usernameInput.closest("form");
+    const submit = form?.querySelector('button[type="submit"]');
+    if (!submit || submit.disabled) throw new Error("login_submit_unavailable");
+    submit.click();
+    await sleep(150);
+    const started = Date.now();
+    const [caps, status] = await Promise.all([
+      window.atlasDesktop.getCapabilities(),
+      window.atlasDesktop.getSessionStatus(),
+    ]);
+    if (Date.now() - started > 1500) throw new Error("concurrent_calls_blocked");
+    if (caps?.status !== "ok" || !(caps?.capabilities?.login && caps?.capabilities?.verify_otp && caps?.capabilities?.logout && caps?.capabilities?.session_status)) {
+      throw new Error("capabilities_not_wired");
+    }
+    if (status?.status !== "ok" || status?.session?.state !== "anonymous") throw new Error("concurrent_status_invalid");
+    const otpInput = await waitFor(() => document.querySelector('input[name="one-time-code"]'), 12000, "otp_input");
+    fill(otpInput, config.otp);
+    await sleep(150);
+    const otpForm = otpInput.closest("form");
+    const otpSubmit = otpForm?.querySelector('button[type="submit"]');
+    if (!otpSubmit || otpSubmit.disabled) throw new Error("otp_submit_unavailable");
+    otpSubmit.click();
+    await waitFor(() => location.pathname !== "/login" && !location.pathname.startsWith("/welcome") && document.querySelector(".ac-topbar-user-btn"), 25000, "authenticated_shell");
+    const authenticated = await window.atlasDesktop.getSessionStatus();
+    if (authenticated?.status !== "ok" || authenticated?.session?.state !== "authenticated" || authenticated?.session?.username !== config.username) {
+      throw new Error("session_not_authenticated_in_frontend");
+    }
+    if (Object.prototype.hasOwnProperty.call(authenticated, "token")) throw new Error("token_exposed_to_frontend");
+    assertNoTokenStorage();
+    sessionStorage.setItem("atlas-smoke-phase", "logout-expected");
+    const userButton = await waitFor(() => document.querySelector(".ac-topbar-user-btn"), 10000, "user_menu_button");
+    userButton.click();
+    const logoutItem = await waitFor(() => document.querySelector(".ac-user-dropdown-logout"), 5000, "logout_menu_item");
+    logoutItem.click();
+    const confirm = await waitFor(() => document.querySelector(".ac-confirm-ok"), 5000, "logout_confirm");
+    confirm.click();
+  };
+  window.addEventListener("load", () => {
+    void (async () => {
+      try {
+        if (!config?.username || !config?.password || !config?.otp) throw new Error("missing_smoke_args");
+        if (phase === "logout-expected") await finishLogout();
+        else await runLoginFlow();
+      } catch (error) {
+        fail("auth", error?.message || error);
+      }
+    })();
   });
 })();
-"#;
+"##;
 
 /// Build the runtime-only credentials for the opt-in authenticated smoke
 /// probe. Values stay in the WebView initialization script and are never
@@ -257,6 +332,56 @@ fn response_json(body: Vec<u8>) -> HttpResponse<Cow<'static, [u8]>> {
     )
 }
 
+fn is_json_media_type(value: &str) -> bool {
+    let media_type = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media_type.ends_with("/json") || media_type.ends_with("+json")
+}
+
+fn api_proxy_http_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u8]>> {
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = HttpResponse::builder()
+        .status(status)
+        .header("X-Content-Type-Options", "nosniff");
+    for (name, value) in reply.headers {
+        builder = builder.header(name, value);
+    }
+    builder.body(Cow::Owned(reply.body)).unwrap_or_else(|_| {
+        plain_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "API response unavailable",
+        )
+    })
+}
+
+fn api_proxy_json_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u8]>> {
+    let is_json = reply
+        .headers
+        .get("content-type")
+        .is_some_and(|value| is_json_media_type(value));
+    let body = if is_json {
+        serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::String(String::from_utf8_lossy(&reply.body).into_owned())
+    };
+    let envelope = serde_json::json!({
+        "status": reply.status,
+        "headers": reply.headers,
+        "body": body,
+    });
+    match serde_json::to_vec(&envelope) {
+        Ok(bytes) => response_json(bytes),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            br#"{"error":"response_unavailable"}"#,
+        ),
+    }
+}
+
 /// Run the local WebView shell until its window is closed.
 ///
 /// # Errors
@@ -287,7 +412,10 @@ pub fn run_with_bridge(
     extra_smoke_script: Option<&str>,
 ) -> Result<(), String> {
     let bundle = Arc::new(WebBundle::open(dist).map_err(|error| error.to_string())?);
-    let ipc = IpcDispatcher::spawn(bridge, IPC_REQUEST_TIMEOUT);
+    let bootstrap = serde_json::to_string(&bridge.session_projection())
+        .unwrap_or_else(|_| r#"{"state":"anonymous"}"#.to_owned());
+    let ipc = IpcDispatcher::spawn(Arc::clone(&bridge), IPC_REQUEST_TIMEOUT);
+    let api_proxy = ApiProxyDispatcher::spawn(bridge, IPC_REQUEST_TIMEOUT);
     let mut event_loop: EventLoop<()> = EventLoop::new();
     let loop_proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -298,20 +426,25 @@ pub fn run_with_bridge(
 
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
+    let base_script = format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}");
     let script = match (smoke_test, extra_smoke_script) {
-        (_, Some(extra)) => format!("{BRIDGE_INIT_SCRIPT}\n{extra}"),
-        (true, None) => format!("{BRIDGE_INIT_SCRIPT}\n{SMOKE_SCRIPT}"),
-        (false, None) => BRIDGE_INIT_SCRIPT.to_owned(),
+        (_, Some(extra)) => format!("{base_script}\n{extra}"),
+        (true, None) => format!("{base_script}\n{SMOKE_SCRIPT}"),
+        (false, None) => base_script,
     };
     let smoke_ok = Arc::new(AtomicBool::new(false));
     let smoke_failed = Arc::new(AtomicBool::new(false));
     let title_ok = Arc::clone(&smoke_ok);
     let title_failed = Arc::clone(&smoke_failed);
     let mut context = WebContext::new(smoke_test.then(|| {
-        std::env::temp_dir().join(format!(
+        let profile = std::env::temp_dir().join(format!(
             "atlas-webview-smoke-profile-{}",
             std::process::id()
-        ))
+        ));
+        // Smoke profiles are disposable and a previous crashed run with the
+        // same PID must not leak a phase marker or session into this run.
+        let _ = std::fs::remove_dir_all(&profile);
+        profile
     }));
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_initialization_script(script)
@@ -355,6 +488,91 @@ pub fn run_with_bridge(
                 });
                 return;
             }
+            if request.uri().path() == API_PROXY_PATH {
+                if *request.method() != Method::POST {
+                    responder.respond(json_error(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        br#"{"error":"method_not_allowed"}"#,
+                    ));
+                    return;
+                }
+                if request.body().len()
+                    > atlas_api::proxy::MAX_PROXY_REQUEST_BYTES + 2 * 1024 * 1024
+                {
+                    responder.respond(json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        br#"{"error":"request_too_large"}"#,
+                    ));
+                    return;
+                }
+                let parsed = match serde_json::from_slice::<ApiProxyRequest>(request.body()) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        responder.respond(json_error(
+                            StatusCode::BAD_REQUEST,
+                            br#"{"error":"invalid_api_request"}"#,
+                        ));
+                        return;
+                    }
+                };
+                let call = parsed.into_call();
+                if call
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.len() > atlas_api::proxy::MAX_PROXY_REQUEST_BYTES)
+                {
+                    responder.respond(json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        br#"{"error":"request_too_large"}"#,
+                    ));
+                    return;
+                }
+                api_proxy.dispatch(call, move |reply| {
+                    responder.respond(api_proxy_json_response(reply));
+                });
+                return;
+            }
+            if request.uri().path().starts_with("/api/") {
+                if request.body().len() > atlas_api::proxy::MAX_PROXY_REQUEST_BYTES {
+                    responder.respond(json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        br#"{"error":"request_too_large"}"#,
+                    ));
+                    return;
+                }
+                let path = request.uri().path_and_query().map_or_else(
+                    || request.uri().path().to_owned(),
+                    |value| value.as_str().to_owned(),
+                );
+                let method = request.method().as_str().to_owned();
+                let headers = request
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                    })
+                    .collect();
+                let body = if request.body().is_empty() {
+                    None
+                } else {
+                    Some(request.body().to_vec())
+                };
+                api_proxy.dispatch(
+                    ApiProxyCall {
+                        path,
+                        method,
+                        headers,
+                        body,
+                    },
+                    move |reply| {
+                        responder.respond(api_proxy_http_response(reply));
+                    },
+                );
+                return;
+            }
             if *request.method() != Method::GET && *request.method() != Method::HEAD {
                 responder.respond(plain_error(
                     StatusCode::METHOD_NOT_ALLOWED,
@@ -365,7 +583,11 @@ pub fn run_with_bridge(
             let path = request.uri().path().to_owned();
             responder.respond(asset_response(&asset_bundle, &path, &csp_server_url));
         })
-        .with_url("atlas://localhost/");
+        .with_url(if smoke_test && extra_smoke_script.is_some() {
+            "atlas://localhost/login"
+        } else {
+            "atlas://localhost/"
+        });
     #[cfg(target_os = "windows")]
     {
         use wry::WebViewBuilderExtWindows;
