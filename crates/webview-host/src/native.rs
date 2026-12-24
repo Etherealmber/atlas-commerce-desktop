@@ -1090,6 +1090,8 @@ pub fn run_with_bridge(
     let webview = builder
         .build_as_child(&window)
         .map_err(|error| format!("webview unavailable: {error}"))?;
+    #[cfg(not(target_os = "windows"))]
+    let _webview_keepalive = &webview;
 
     let smoke_ok_for_loop = Arc::clone(&smoke_ok);
     let exit_requested_for_loop = Arc::clone(&exit_requested);
