@@ -4,6 +4,7 @@
 //! returns a token to JavaScript. Production implementations persist sessions
 //! only in the OS vault; the generic `LocalStore` is not involved.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -43,6 +44,69 @@ impl SessionVault for OsVault {
 struct PendingLogin {
     username: String,
     password: Zeroizing<String>,
+}
+
+/// JSON body accepted by the local custom-scheme API proxy endpoint. The
+/// frontend adapter sends only a method, relative `/api/...` path, selected
+/// headers and an optional UTF-8 body. Any supplied Authorization header is
+/// ignored by Rust and never forwarded.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiProxyRequest {
+    pub path: String,
+    pub method: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// Internal normalized proxy request used by both the JSON endpoint and the
+/// direct same-origin `/api/*` custom-scheme route.
+#[derive(Debug)]
+pub struct ApiProxyCall {
+    pub path: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+impl ApiProxyRequest {
+    #[must_use]
+    pub fn into_call(self) -> ApiProxyCall {
+        ApiProxyCall {
+            path: self.path,
+            method: self.method,
+            headers: self.headers.into_iter().collect(),
+            body: self.body.map(String::into_bytes),
+        }
+    }
+}
+
+/// Raw HTTP result returned to the Wry response adapter.
+#[derive(Debug)]
+pub struct ApiProxyReply {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl ApiProxyReply {
+    fn error(status: u16, code: &'static str) -> Self {
+        let body = serde_json::json!({
+            "success": false,
+            "code": code,
+            "error": "Service indisponible."
+        });
+        let bytes = serde_json::to_vec(&body).unwrap_or_default();
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        Self {
+            status,
+            headers,
+            body: bytes,
+        }
+    }
 }
 
 pub struct DesktopBridge {
@@ -209,6 +273,59 @@ impl DesktopBridge {
         }
     }
 
+    /// Token-free projection used by the host only to seed the page's
+    /// synchronous desktop-session flag before the frontend bundle starts.
+    #[must_use]
+    pub fn session_projection(&self) -> SessionState {
+        self.session_state()
+    }
+
+    /// Forward an authenticated same-origin API request. The JS-supplied
+    /// Authorization header is never part of [`ApiProxyCall`]; the Rust client
+    /// injects the vault-backed bearer token. Credential/token-issuing auth
+    /// endpoints are only reachable through the typed login/OTP bridge.
+    pub async fn api_proxy(&self, call: ApiProxyCall) -> ApiProxyReply {
+        let path_only = call.path.split('?').next().unwrap_or_default();
+        let normalized = path_only.trim_end_matches('/').to_ascii_lowercase();
+        if matches!(
+            normalized.as_str(),
+            "/api/auth/login"
+                | "/api/auth/verify-otp"
+                | "/api/auth/verify-link"
+                | "/api/auth/role-refresh"
+                | "/api/auth/webauthn/login/verify"
+                | "/api/auth/webauthn/register/verify"
+                | "/api/demo/start"
+        ) {
+            return ApiProxyReply::error(403, "desktop_bridge_required");
+        }
+        let request = atlas_api::proxy::ProxyRequest {
+            method: &call.method,
+            path: &call.path,
+            headers: &call.headers,
+            body: call.body.as_deref(),
+        };
+        let Ok(mut response) = self.client.proxy_request(request).await else {
+            return ApiProxyReply::error(502, "desktop_proxy_unavailable");
+        };
+        let headers: BTreeMap<String, String> = response.headers.drain(..).collect();
+        if headers
+            .get("content-type")
+            .is_some_and(|value| is_json_media_type(value))
+            && let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&response.body)
+        {
+            strip_token_fields(&mut value);
+            if let Ok(bytes) = serde_json::to_vec(&value) {
+                response.body = bytes;
+            }
+        }
+        ApiProxyReply {
+            status: response.status,
+            headers,
+            body: response.body,
+        }
+    }
+
     fn finish_login(
         &self,
         id: u64,
@@ -263,6 +380,35 @@ impl DesktopBridge {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         Response::ok(id, Some(state))
+    }
+}
+
+fn is_json_media_type(value: &str) -> bool {
+    let media_type = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media_type.ends_with("/json") || media_type.ends_with("+json")
+}
+
+fn strip_token_fields(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.remove("token");
+            object.remove("access_token");
+            object.remove("refresh_token");
+            for nested in object.values_mut() {
+                strip_token_fields(nested);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for nested in items {
+                strip_token_fields(nested);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -349,6 +495,78 @@ impl IpcDispatcher {
     }
 
     /// Cancel all in-flight requests. Used when the WebView shell closes.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+struct ApiProxyJob {
+    call: ApiProxyCall,
+    reply: Box<dyn FnOnce(ApiProxyReply) + Send + 'static>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Async worker for the Rust-managed API proxy. It shares the same bridge
+/// instance as [`IpcDispatcher`] but uses its own task per request, so a slow
+/// resource fetch cannot block login/OTP/logout IPC or vice versa.
+#[derive(Clone)]
+pub struct ApiProxyDispatcher {
+    sender: tokio::sync::mpsc::UnboundedSender<ApiProxyJob>,
+    shutdown: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl ApiProxyDispatcher {
+    /// Start the proxy worker with the same bounded timeout as IPC requests.
+    #[must_use]
+    pub fn spawn(bridge: Arc<DesktopBridge>, timeout: Duration) -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<ApiProxyJob>();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let shutdown = Arc::new(shutdown);
+        let _ = std::thread::Builder::new()
+            .name("atlas-api-proxy-worker".to_owned())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    while let Some(job) = receiver.recv().await {
+                        let bridge = Arc::clone(&bridge);
+                        tokio::spawn(async move {
+                            let reply = tokio::select! {
+                                result = tokio::time::timeout(timeout, bridge.api_proxy(job.call)) => {
+                                    result.unwrap_or_else(|_| ApiProxyReply::error(504, "desktop_proxy_timeout"))
+                                }
+                                _ = cancelled(job.cancel) => ApiProxyReply::error(503, "desktop_proxy_cancelled"),
+                            };
+                            (job.reply)(reply);
+                        });
+                    }
+                });
+            });
+        Self { sender, shutdown }
+    }
+
+    /// Enqueue one already-parsed proxy call. On a dead worker the callback is
+    /// invoked synchronously with a typed error envelope.
+    pub fn dispatch<F>(&self, call: ApiProxyCall, reply: F)
+    where
+        F: FnOnce(ApiProxyReply) + Send + 'static,
+    {
+        let job = ApiProxyJob {
+            call,
+            reply: Box::new(reply),
+            cancel: self.shutdown.subscribe(),
+        };
+        if let Err(error) = self.sender.send(job) {
+            let job = error.0;
+            (job.reply)(ApiProxyReply::error(503, "desktop_proxy_unavailable"));
+        }
+    }
+
+    /// Cancel all in-flight proxy requests when the shell closes.
     pub fn shutdown(&self) {
         let _ = self.shutdown.send(true);
     }
@@ -495,13 +713,30 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let job = std::thread::spawn(move || {
             let mut requests = Vec::new();
-            for step in 0..2 {
+            for step in 0..3 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let request = read_http_request(&mut socket);
                 let (headers, body) = request.split_once("\r\n\r\n").unwrap();
                 let normalized = headers.to_ascii_lowercase();
-                let payload: serde_json::Value = serde_json::from_str(body).unwrap();
-                let response = if step == 0 {
+                let response = if step == 2 {
+                    if !normalized.starts_with("get /api/auth/me ") {
+                        panic!("expected authenticated API proxy request");
+                    }
+                    let expected_authorization = format!("authorization: bearer {token}");
+                    if !normalized
+                        .lines()
+                        .any(|line| line == expected_authorization)
+                    {
+                        panic!("proxy did not inject the real session token");
+                    }
+                    if normalized.contains("desktop-session-managed-by-rust") {
+                        panic!("frontend marker reached the upstream server");
+                    }
+                    format!(
+                        r#"{{"success":true,"data":{{"username":"{username}","role":"owner"}},"token":"must-not-cross"}}"#
+                    )
+                } else if step == 0 {
+                    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
                     if !normalized.starts_with("post /api/auth/login ") {
                         panic!("expected login endpoint");
                     }
@@ -510,6 +745,7 @@ mod tests {
                     }
                     r#"{"success":false,"needs_otp":true}"#.to_owned()
                 } else {
+                    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
                     if !normalized.starts_with("post /api/auth/verify-otp ") {
                         panic!("expected OTP verification endpoint");
                     }
@@ -883,6 +1119,39 @@ mod tests {
             Some(SessionState::Authenticated { .. })
         ));
 
+        let proxied = bridge
+            .api_proxy(ApiProxyCall {
+                path: "/api/auth/me".into(),
+                method: "GET".into(),
+                headers: vec![(
+                    "Authorization".into(),
+                    "Bearer desktop-session-managed-by-rust".into(),
+                )],
+                body: None,
+            })
+            .await;
+        assert_eq!(proxied.status, 200);
+        let proxy_body = String::from_utf8(proxied.body).unwrap();
+        assert!(proxy_body.contains(&username));
+        assert!(proxy_body.contains("\"role\":\"owner\""));
+        assert!(!proxy_body.contains("must-not-cross"));
+        assert_eq!(
+            proxied.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        let blocked = bridge
+            .api_proxy(ApiProxyCall {
+                path: "/api/auth/login".into(),
+                method: "POST".into(),
+                headers: vec![],
+                body: Some(br#"{"username":"owner","password":"must-not-cross"}"#.to_vec()),
+            })
+            .await;
+        assert_eq!(blocked.status, 403);
+        let blocked_body = String::from_utf8(blocked.body).unwrap();
+        assert!(blocked_body.contains("desktop_bridge_required"));
+        assert!(!blocked_body.contains("must-not-cross"));
+
         let logout = bridge
             .handle(Request::Logout {
                 version: PROTOCOL_VERSION,
@@ -909,8 +1178,9 @@ mod tests {
         assert_eq!(retry_otp.error, Some(ErrorCode::InvalidOtp));
 
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert!(requests[0].starts_with("POST /api/auth/login "));
         assert!(requests[1].starts_with("POST /api/auth/verify-otp "));
+        assert!(requests[2].starts_with("GET /api/auth/me "));
     }
 }

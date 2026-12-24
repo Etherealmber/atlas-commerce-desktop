@@ -1,12 +1,35 @@
 #![cfg(any(target_os = "windows", target_os = "macos"))]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-fn read_request(socket: &mut std::net::TcpStream) -> String {
+#[derive(Clone)]
+struct Expected {
+    username: String,
+    password: String,
+    otp: String,
+    token: String,
+}
+
+#[derive(Clone)]
+struct Seen {
+    method: String,
+    path: String,
+    real_token: bool,
+    sentinel_token: bool,
+}
+
+struct MockState {
+    expected: Expected,
+    seen: Mutex<Vec<Seen>>,
+}
+
+fn read_request(socket: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 4096];
     let mut header_end = None;
@@ -35,99 +58,283 @@ fn read_request(socket: &mut std::net::TcpStream) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+fn send_response(socket: &mut TcpStream, status: &str, body: &str) {
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = socket.write_all(reply.as_bytes());
+}
+
+fn handle_connection(mut socket: TcpStream, state: Arc<MockState>) {
+    let request = read_request(&mut socket);
+    let (head, body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_ascii_uppercase();
+    let path = parts
+        .next()
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let headers = lines
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        })
+        .collect::<Vec<_>>();
+    let authorization = headers
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    let expected_auth = format!("Bearer {}", state.expected.token);
+    let real_token = authorization == expected_auth;
+    let sentinel_token = authorization.contains("desktop-session-managed-by-rust");
+    state.seen.lock().unwrap().push(Seen {
+        method: method.clone(),
+        path: path.clone(),
+        real_token,
+        sentinel_token,
+    });
+
+    match path.as_str() {
+        "/api/auth/login" => {
+            let value: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            if method != "POST"
+                || value["username"] != state.expected.username
+                || value["password"] != state.expected.password
+            {
+                send_response(
+                    &mut socket,
+                    "401 Unauthorized",
+                    r#"{"success":false,"code":"BAD_PASSWORD"}"#,
+                );
+                return;
+            }
+            // Keep the login pending long enough for the smoke script to prove
+            // that concurrent capabilities/session-status calls are responsive.
+            std::thread::sleep(Duration::from_millis(2500));
+            send_response(
+                &mut socket,
+                "200 OK",
+                r#"{"success":false,"needs_otp":true}"#,
+            );
+        }
+        "/api/auth/verify-otp" => {
+            let value: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            if method != "POST"
+                || value["username"] != state.expected.username
+                || value["password"] != state.expected.password
+                || value["otp"] != state.expected.otp
+            {
+                send_response(
+                    &mut socket,
+                    "401 Unauthorized",
+                    r#"{"success":false,"code":"BAD_OTP"}"#,
+                );
+                return;
+            }
+            let body = format!(
+                r#"{{"success":true,"needs_otp":false,"token":"{}","username":"{}","role":"owner","display_name":"Owner"}}"#,
+                state.expected.token, state.expected.username
+            );
+            send_response(&mut socket, "200 OK", &body);
+        }
+        "/api/auth/me" => {
+            if !real_token {
+                send_response(
+                    &mut socket,
+                    "401 Unauthorized",
+                    r#"{"success":false,"code":"UNAUTHORIZED"}"#,
+                );
+                return;
+            }
+            let body = format!(
+                r#"{{"success":true,"data":{{"ok":true,"username":"{}","role":"owner","is_owner":true,"display_name":"Owner","avatar_url":"","email":""}}}}"#,
+                state.expected.username
+            );
+            send_response(&mut socket, "200 OK", &body);
+        }
+        "/api/auth/device-status" => {
+            send_response(
+                &mut socket,
+                "200 OK",
+                r#"{"success":true,"trusted":false,"biometric_registered":false,"credential_count":0,"password_configured":true}"#,
+            );
+        }
+        "/api/demo/config" => {
+            send_response(
+                &mut socket,
+                "200 OK",
+                r#"{"success":true,"data":{"enabled":false}}"#,
+            );
+        }
+        "/api/auth/logout" => {
+            if !real_token {
+                send_response(
+                    &mut socket,
+                    "401 Unauthorized",
+                    r#"{"success":false,"code":"UNAUTHORIZED"}"#,
+                );
+                return;
+            }
+            send_response(&mut socket, "200 OK", r#"{"success":true,"data":null}"#);
+        }
+        _ => {
+            send_response(&mut socket, "200 OK", r#"{"success":true,"data":[]}"#);
+        }
+    }
+}
+
 #[test]
-fn mounted_bundle_auth_round_trip_uses_async_bridge_and_memory_vault() {
+fn real_frontend_login_otp_api_logout_uses_bridge_and_proxy() {
     if std::env::var("ATLAS_WEBVIEW_AUTH_SMOKE").ok().as_deref() != Some("1") {
         eprintln!("skipped: set ATLAS_WEBVIEW_AUTH_SMOKE=1 to launch a real WebView");
         return;
     }
 
-    let username = format!("desktop-smoke-{}", std::process::id());
-    let password = format!("runtime-smoke-password-{}", std::process::id());
-    let otp = format!("{:06}", 300_000 + (std::process::id() % 600_000));
-    let token = format!("runtime-smoke-token-{}", std::process::id());
+    let expected = Expected {
+        username: format!("desktop-smoke-{}", std::process::id()),
+        password: format!("runtime-smoke-password-{}", std::process::id()),
+        otp: format!("{:06}", 300_000 + (std::process::id() % 600_000)),
+        token: format!("runtime-smoke-token-{}", std::process::id()),
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let server_username = username.clone();
-    let server_password = password.clone();
-    let server_otp = otp.clone();
-    let server_token = token.clone();
+    let state = Arc::new(MockState {
+        expected: expected.clone(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server_state = Arc::clone(&state);
     let server = std::thread::spawn(move || {
-        for step in 0..2 {
-            let (mut socket, _) = listener.accept().unwrap();
-            let request = read_request(&mut socket);
-            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
-            let normalized = headers.to_ascii_lowercase();
-            let payload: serde_json::Value = serde_json::from_str(body).unwrap();
-            let response = if step == 0 {
-                if !normalized.starts_with("post /api/auth/login ") {
-                    panic!("expected the login endpoint");
+        while !server_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let connection_state = Arc::clone(&server_state);
+                    std::thread::spawn(move || handle_connection(stream, connection_state));
                 }
-                if payload["username"] != server_username || payload["password"] != server_password
-                {
-                    panic!("login mock received unexpected credentials");
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(2500));
-                r#"{"success":false,"needs_otp":true}"#.to_owned()
-            } else {
-                if !normalized.starts_with("post /api/auth/verify-otp ") {
-                    panic!("expected the OTP verification endpoint");
-                }
-                if payload["username"] != server_username
-                    || payload["password"] != server_password
-                    || payload["otp"] != server_otp
-                {
-                    panic!("OTP mock received unexpected credentials");
-                }
-                format!(
-                    r#"{{"success":true,"needs_otp":false,"token":"{server_token}","username":"{server_username}","role":"owner","display_name":"Owner"}}"#
-                )
-            };
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                response.len()
-            );
-            socket.write_all(reply.as_bytes()).unwrap();
+                Err(_) => break,
+            }
         }
     });
 
-    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("web-dist");
-    let output = Command::new(env!("CARGO_BIN_EXE_atlas-commerce-webview-host"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_atlas-commerce-webview-host"))
         .arg("--dist")
-        .arg(&dist)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("web-dist"))
         .arg("--server")
         .arg(format!("http://{address}"))
         .arg("--fingerprint")
         .arg(format!("smoke-fingerprint-{}", std::process::id()))
         .arg("--smoke-auth")
-        .env("ATLAS_SMOKE_USERNAME", &username)
-        .env("ATLAS_SMOKE_PASSWORD", &password)
-        .env("ATLAS_SMOKE_OTP", &otp)
-        .env("ATLAS_SMOKE_TOKEN", &token)
-        .output()
+        .env("ATLAS_SMOKE_USERNAME", &expected.username)
+        .env("ATLAS_SMOKE_PASSWORD", &expected.password)
+        .env("ATLAS_SMOKE_OTP", &expected.otp)
+        .env("ATLAS_SMOKE_TOKEN", &expected.token)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-
-    let mut output_text = String::from_utf8_lossy(&output.stdout).into_owned();
-    output_text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut stdout = stdout;
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut stderr = stderr;
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(70) {
+            let _ = child.kill();
+            let _ = child.wait();
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            panic!("real-frontend WebView smoke did not finish within 70 seconds");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stdout = stdout_reader.join().unwrap();
+    let stderr = stderr_reader.join().unwrap();
+    let mut output_text = String::from_utf8_lossy(&stdout).into_owned();
+    output_text.push_str(&String::from_utf8_lossy(&stderr));
     let redacted = output_text
-        .replace(&password, "[redacted-password]")
-        .replace(&otp, "[redacted-otp]")
-        .replace(&token, "[redacted-token]");
+        .replace(&expected.password, "[redacted-password]")
+        .replace(&expected.otp, "[redacted-otp]")
+        .replace(&expected.token, "[redacted-token]");
     assert!(
-        output.status.success(),
-        "WebView auth smoke failed:\n{redacted}"
+        status.success(),
+        "real-frontend WebView smoke failed:\n{redacted}"
     );
     assert!(
-        !output_text.contains(&password),
+        !output_text.contains(&expected.password),
         "password leaked to smoke stdout/stderr"
     );
     assert!(
-        !output_text.contains(&otp),
+        !output_text.contains(&expected.otp),
         "OTP leaked to smoke stdout/stderr"
     );
     assert!(
-        !output_text.contains(&token),
+        !output_text.contains(&expected.token),
         "raw token leaked to smoke stdout/stderr"
     );
+
+    stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
+    let seen = state.seen.lock().unwrap().clone();
+    let count = |method: &str, path: &str| {
+        seen.iter()
+            .filter(|entry| entry.method == method && entry.path == path)
+            .count()
+    };
+    assert_eq!(
+        count("POST", "/api/auth/login"),
+        1,
+        "login must originate from the bridge once"
+    );
+    assert_eq!(
+        count("POST", "/api/auth/verify-otp"),
+        1,
+        "OTP must originate from the bridge once"
+    );
+    assert!(
+        count("POST", "/api/auth/logout") >= 1,
+        "frontend logout must reach the server"
+    );
+    assert!(
+        seen.iter()
+            .any(|entry| entry.method == "GET" && entry.path == "/api/auth/me" && entry.real_token),
+        "authenticated frontend API must pass through the Rust proxy"
+    );
+    assert!(
+        !seen.iter().any(|entry| entry.sentinel_token),
+        "the non-secret JS session marker must never leave Rust"
+    );
+    assert!(
+        seen.iter()
+            .filter(|entry| entry.path == "/api/auth/logout")
+            .all(|entry| entry.real_token),
+        "logout proxy call must inject the real vault token"
+    );
 }

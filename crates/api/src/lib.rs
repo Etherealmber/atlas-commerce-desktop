@@ -31,6 +31,7 @@ pub mod mobile_actions;
 pub mod models;
 pub mod payroll;
 pub mod probe;
+pub mod proxy;
 pub mod reports;
 pub mod scan;
 pub mod vendors;

@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 /// JSON IPC endpoint reserved by the host on the same custom scheme as the app.
 pub const IPC_PATH: &str = "/__atlas/ipc";
+/// JSON request/response wrapper for the Rust-managed authenticated API proxy.
+pub const API_PROXY_PATH: &str = "/__atlas/api";
 /// Upper bound for one local asset response. The production bundle's current
 /// largest entry is well below this limit.
 pub const MAX_WEB_ASSET_BYTES: u64 = 64 * 1024 * 1024;

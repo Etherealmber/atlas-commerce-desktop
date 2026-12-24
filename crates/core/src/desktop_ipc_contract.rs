@@ -4,9 +4,10 @@
 //! It carries credentials only in the in-memory login/OTP request and never
 //! returns a session token to the frontend. Rust remains responsible for
 //! origin checks, limits, error mapping, OS-vault storage and logging policy.
-//! The pinned `web/atlas-commerce` frontend does not yet implement a desktop
-//! adapter, so these shapes do not by themselves establish an end-to-end
-//! production login.
+//! The pinned `web/atlas-commerce` adapter uses these operations from the real
+//! login/OTP UI and reads only the token-free session projection. A separate
+//! Rust-managed `/api/` proxy injects the vault token for authenticated API
+//! calls; these shapes still never carry a raw token.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -286,12 +287,11 @@ impl Response {
     }
 }
 
-/// Facts about the current build's WebView integration. `web_dist_mounted` is
-/// true only for Windows/macOS builds where the default packaged shell mounts
-/// the pinned bundle and a real WebView launch smoke is part of CI. The live
-/// login flag remains false until the pinned frontend itself calls the injected
-/// desktop bridge and that production path is exercised. See
-/// docs/DEVICE-OFFLINE-STATUS.md.
+/// Facts about the current build's WebView integration. Both flags are true
+/// only for Windows/macOS builds where the default packaged shell mounts the
+/// pinned bundle, the web-core adapter calls the bridge, and a real mounted
+/// frontend login/OTP/API/logout smoke runs in CI. Linux stays false because
+/// its WebView host is compile-time gated. See docs/DEVICE-OFFLINE-STATUS.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntegrationReadiness {
     pub web_dist_mounted: bool,
@@ -301,7 +301,7 @@ pub struct IntegrationReadiness {
 impl IntegrationReadiness {
     pub const CURRENT: Self = Self {
         web_dist_mounted: cfg!(any(target_os = "windows", target_os = "macos")),
-        live_login_ipc: false,
+        live_login_ipc: cfg!(any(target_os = "windows", target_os = "macos")),
     };
 }
 
@@ -422,12 +422,10 @@ mod tests {
     }
 
     #[test]
-    fn readiness_is_not_flipped_by_provisional_implementation() {
+    fn readiness_matches_verified_webview_platforms() {
         let readiness = IntegrationReadiness::CURRENT;
-        assert_eq!(
-            readiness.web_dist_mounted,
-            cfg!(any(target_os = "windows", target_os = "macos"))
-        );
-        assert!(!readiness.live_login_ipc);
+        let supported = cfg!(any(target_os = "windows", target_os = "macos"));
+        assert_eq!(readiness.web_dist_mounted, supported);
+        assert_eq!(readiness.live_login_ipc, supported);
     }
 }

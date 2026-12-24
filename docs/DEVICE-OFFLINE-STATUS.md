@@ -45,60 +45,71 @@ GTK/WebKit2GTK 4.1 backend is not installed across the current CI and CodeQL
 Linux setup, so the Linux host binary prints that fact and exits rather than
 faking a WebView. The web submodule and the committed
 `crates/webview-host/web-dist` resources are the verified bundle for merged
-web-core PR #361 at `44b34fbcc422d42fe2907a0736623f29aa05f560`.
-Using the same bundle is the intended way to preserve UI behavior, not
-evidence of 100% parity until packaged platform behavior and interactions are
-measured. The existing egui application remains the fallback.
+web-core PR #365 at `2d13e5fa609a0f6c1b7c8ffd1c27d5dd34386c3a`. Using the same
+bundle is intended to preserve UI behavior, not evidence of 100% parity until
+packaged platform behavior and interactions are measured. The existing egui
+application remains the fallback.
 
 `desktop_ipc_contract` protocol v2 defines typed capability, login, OTP,
 session-status and logout requests plus a bounded response projection with an
 allowlisted error vocabulary. No response carries a token, and request Debug
 output redacts the password. Errors include explicit `timeout` and `cancelled`
-classes. `atlas-webview-host` adds a stateful Rust bridge
-that calls the existing API login endpoint, persists only a successful session
-in the OS vault, exposes anonymous/authenticated state and clears both on
-logout. The custom-scheme handler only copies the request body and enqueues it
-on a Tokio worker thread; it never runs HTTP or vault calls on the WebView UI
-loop. Each request is bounded by a 20-second worker timeout, is cancelled with
-a typed `cancelled` response when the shell shuts down, and slow-login tests
-prove concurrent capabilities/session-status responses remain timely. Unit
-tests use a local mock HTTP server and an in-memory vault; the Linux OS-vault
-fixture additionally exercises snapshot-key storage through the real Secret
-Service. The Wry host serves local assets with a per-index CSP whose
-`script-src` uses exact SHA-256 hashes of inline bootstrap scripts and no
-`'unsafe-inline'`; `style-src` still permits inline style attributes. It
-injects a typed `window.atlasDesktop` fetch bridge. The pinned frontend itself
-still does not call that bridge: its Login page uses `fetch('/api/auth/login')`
-and `src/pages/Login.tsx`'s `afterToken()` persists `stock_auth_token`, then API
-helpers send that bearer token. A desktop-safe frontend adapter therefore needs
-two coordinated changes in `atlas-commerce`: Login/OTP should use
-`window.atlasDesktop.login/verifyOtp` and render the token-free
-`SessionState`, without `afterToken`/localStorage; and authenticated API calls
-must go through a Rust-managed token proxy (or equivalent session abstraction)
-because the bridge intentionally never exposes the raw token. Those changes are
-not in the pinned submodule. The host does expose and test the contract through
-an injected smoke probe, so this is not a production-frontend login claim.
-`IntegrationReadiness::CURRENT` sets `web_dist_mounted` true only for
-Windows/macOS builds, where the default packaged launch of the bundled shell is
-covered by a real-window CI smoke; it stays false on the Linux compile-time
-gate. `live_login_ipc` remains false until the pinned frontend calls the bridge
-and both sides run together.
+classes. `atlas-webview-host` adds a stateful Rust bridge that calls the API
+login endpoint, persists only a successful session in the OS vault, exposes
+anonymous/authenticated state and clears both on logout. The custom-scheme
+handler only copies request bodies and enqueues work on dedicated Tokio worker
+threads; HTTP and vault calls never run on the WebView UI loop. Each request is
+bounded by a 20-second timeout, is cancelled with a typed response when the
+shell shuts down, and slow-login tests prove concurrent capabilities/session-
+status responses remain timely. Unit tests use a local mock HTTP server and an
+in-memory vault; the Linux OS-vault fixture exercises snapshot-key storage
+through the real Secret Service. The Wry host serves local assets with a
+per-index CSP whose `script-src` uses exact SHA-256 hashes of inline bootstrap
+scripts and no `'unsafe-inline'`; `style-src` still permits inline style
+attributes.
 
-The host's `--smoke-auth` integration test mounts the real pinned bundle in a
-window, injects a test-only script that calls `window.atlasDesktop`, and uses
-a mock HTTP server plus an in-memory `SessionVault`. It asserts a delayed
-login challenge does not block concurrent capabilities/session-status calls,
-OTP verification returns a token-free authenticated projection and saves the
-session, logout clears the vault and anonymous status, and password/OTP values
-are absent from responses, smoke stdout/stderr and browser localStorage/
-sessionStorage. This is run on the Windows CI runner and locally; it verifies
-the host bridge, not the production frontend's own login code. The bridge unit
-test covers the same OTP/session/logout path without a window. The verified
-bundle is committed at `crates/webview-host/web-dist` and the Windows Inno/MSI
-installers and macOS app bundle copy it beside the executable; the default
-entry uses it. Packaging still uploads the host binary separately and keeps the
-Linux artifact on the egui path.
+The merged web adapter (`src/lib/desktopBridge.ts` plus wiring in `auth.ts`,
+`Login.tsx`, `api.ts` and `App.tsx`) restores a token-free desktop session from
+the host bootstrap, calls `window.atlasDesktop.login` / `verifyOtp` from the
+real Login screen, persists only non-secret profile fields, routes JSON API
+requests through `window.atlasDesktop.apiRequest`, and awaits
+`window.atlasDesktop.logout()` before clearing local UI state and navigating
+to `/login`. `stock_auth_token` is never written in desktop mode; a legacy
+web token is removed on startup. Other same-origin `/api/*` fetches are also
+forwarded at the custom-scheme layer. Rust ignores any JS-supplied
+Authorization header, injects the vault-held bearer token only inside Rust,
+strips `token` / `access_token` / `refresh_token` fields from JSON responses,
+and refuses direct proxy access to the token-issuing login, OTP, link, role
+refresh, WebAuthn verification and demo-start endpoints. The proxy is limited
+to `/api/` paths, an allowlist of request/response headers, 16 KiB paths,
+32 MiB request bodies and 64 MiB response bodies.
 
+The `--smoke-auth` integration test now drives the real rendered Login form:
+it fills the username/password fields, waits for the OTP form, fills the code,
+reaches the authenticated Shell, triggers the account-menu logout and confirms
+the login screen reappears. It uses a mock HTTP server and an in-memory
+`SessionVault`; the mock asserts one bridge login, one bridge OTP verification,
+an authenticated `/api/auth/me` through the proxy and a real-token server
+logout, with no sentinel marker crossing upstream. The smoke also monitors
+`Storage.setItem` for `stock_auth_token` (zero writes), scans browser storage
+for password/OTP/sentinel, checks Rust smoke stdout/stderr for raw token,
+password and OTP, and checks the in-memory vault saw exactly one save and one
+remove. It runs locally and on the Windows CI runner; macOS CI attempts the
+same real-window probe. This verifies the mock-server path only: no production
+backend login, real production OTP delivery, signed release installer, or
+per-engine CSP attack suite is claimed.
+
+`IntegrationReadiness::CURRENT` sets both `web_dist_mounted` and
+`live_login_ipc` true only for Windows/macOS builds, where the default packaged
+launch and real mounted-frontend smoke are covered; both stay false on the
+Linux compile-time gate. `private_sqlite_file` Windows ACL enforcement is still
+the documented fail-closed typed `Unsupported` path (needs Win32 reparse-point,
+token-SID, `SetEntriesInAclW` and protected-DACL handling reviewed on a Windows
+runner); deep-link and start-hidden launches still use the explicit logged egui
+fallback. The verified bundle is committed at `crates/webview-host/web-dist`
+and the Windows Inno/MSI installers and macOS app bundle copy it beside the
+executable; packaging uploads the host binary separately and keeps Linux on the
+egui path.
 ## Storage threat model and encryption boundary
 
 The current SQLite database contains plaintext business records and journal
