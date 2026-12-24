@@ -26,6 +26,7 @@ pub enum DesktopSettingsCommand {
     SetAutoDownload { enabled: bool },
     SetAutoSilent { enabled: bool },
     SetAutostart { enabled: bool },
+    SetCloseToTray { enabled: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,7 @@ pub struct DesktopSettingsView {
     pub autostart_state: &'static str,
     pub auto_download: bool,
     pub auto_silent: bool,
+    pub close_to_tray: bool,
     pub phase: &'static str,
     pub available_version: Option<String>,
     pub downloaded_version: Option<String>,
@@ -147,6 +149,9 @@ impl DesktopSettings {
                 }
             }
             DesktopSettingsCommand::SetAutostart { enabled } => self.set_autostart(enabled),
+            DesktopSettingsCommand::SetCloseToTray { enabled } => {
+                self.set_update_preference(|settings| settings.close_to_tray = enabled);
+            }
         }
         self.view()
     }
@@ -177,6 +182,7 @@ impl DesktopSettings {
             autostart_state,
             auto_download: settings.update_auto_download,
             auto_silent: settings.update_auto_silent,
+            close_to_tray: settings.close_to_tray,
             phase: phase.as_str(),
             available_version: available,
             downloaded_version: downloaded,
@@ -201,6 +207,10 @@ impl DesktopSettings {
     fn automatic_updates_enabled(&self) -> bool {
         let state = lock(&self.shared);
         state.settings.update_auto_download || state.settings.update_auto_silent
+    }
+
+    pub fn close_to_tray(&self) -> bool {
+        lock(&self.shared).settings.close_to_tray
     }
 
     fn set_update_preference(&self, change: impl FnOnce(&mut Settings)) {

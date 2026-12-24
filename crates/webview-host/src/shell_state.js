@@ -20,6 +20,23 @@
           el.style.setProperty("display", "none", "important");
         }
       }
+      const rail = document.querySelector(".ac-sidebar");
+      if (rail) {
+        const centered = [
+          ["top", "50%"],
+          ["bottom", "auto"],
+          ["height", "auto"],
+          ["max-height", "calc(100vh - 96px)"],
+          ["transform", "translateY(-50%)"],
+          ["margin-top", "0"],
+          ["margin-bottom", "0"],
+        ];
+        for (const [name, value] of centered) {
+          if (rail.style.getPropertyValue(name) !== value || rail.style.getPropertyPriority(name) !== "important") {
+            rail.style.setProperty(name, value, "important");
+          }
+        }
+      }
     } catch { /* rail-only chrome is best effort */ }
   };
   const report = () => {

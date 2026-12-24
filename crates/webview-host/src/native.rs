@@ -25,6 +25,8 @@ use crate::native_shell::{
 };
 use atlas_core::desktop_ipc_contract::{Response, SessionState, parse_request};
 use atlas_core::web_dist::{API_PROXY_PATH, IPC_PATH, WebBundle, WebBundleError};
+#[cfg(target_os = "windows")]
+use atlas_ui::tray::{TrayCommand, TrayHandle};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::run_return::EventLoopExtRunReturn;
@@ -159,6 +161,7 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
     setAutoDownload: (enabled) => settingsCommand("set_auto_download", { enabled: !!enabled }),
     setAutoSilent: (enabled) => settingsCommand("set_auto_silent", { enabled: !!enabled }),
     setAutostart: (enabled) => settingsCommand("set_autostart", { enabled: !!enabled }),
+    setCloseToTray: (enabled) => settingsCommand("set_close_to_tray", { enabled: !!enabled }),
   });
 })();
 "#;
@@ -166,7 +169,6 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 /// Non-secret route/theme/profile reporter for the native Rust chrome. It never
 /// creates DOM and never reads or writes a session credential.
 const SHELL_STATE_SCRIPT: &str = include_str!("shell_state.js");
-const LOADING_SCREEN_SCRIPT: &str = include_str!("loading_screen.js");
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
 /// trip. The title is the only signal read by Rust; no credential is involved.
@@ -871,6 +873,15 @@ pub fn run_with_bridge(
             let _ = wake_proxy.send_event(());
         })),
     ));
+    #[cfg(target_os = "windows")]
+    let mut tray = if smoke_test {
+        None
+    } else {
+        let tray_wake = loop_proxy.clone();
+        TrayHandle::spawn(atlas_ui::i18n::Locale::French, move || {
+            let _ = tray_wake.send_event(());
+        })
+    };
     let settings_handler = Arc::clone(&desktop_settings);
     let mut window_builder = WindowBuilder::new()
         .with_title("Atlas Commerce")
@@ -927,7 +938,7 @@ pub fn run_with_bridge(
     // applied. macOS/browser keep the same web bar without native chrome.
     let base_script = if cfg!(target_os = "windows") {
         format!(
-            "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{LOADING_SCREEN_SCRIPT}\n{SHELL_STATE_SCRIPT}"
+            "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
         )
     } else {
         format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}")
@@ -1200,6 +1211,28 @@ pub fn run_with_bridge(
             return;
         }
         #[cfg(target_os = "windows")]
+        if let Some(tray_handle) = tray.as_mut() {
+            for command in tray_handle.drain() {
+                match command {
+                    TrayCommand::Show => {
+                        window.set_visible(true);
+                        window.set_minimized(false);
+                        window.set_focus();
+                    }
+                    TrayCommand::QuickStats => {
+                        window.set_visible(true);
+                        window.set_minimized(false);
+                        window.set_focus();
+                        navigate_webview(&webview, "/dashboard");
+                    }
+                    TrayCommand::Quit => {
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
         while let Ok(shell_event) = shell_rx.try_recv() {
             match shell_event {
                 ShellEvent::Status(status) => {
@@ -1221,8 +1254,22 @@ pub fn run_with_bridge(
                     }
                 }
                 ShellEvent::Action(action) => {
-                    handle_native_action(action, &webview, &native_shell, &window, control_flow);
-                    sync_webview_layout(&webview, &native_shell, &window);
+                    if matches!(action, ShellAction::CloseWindow) {
+                        if desktop_settings.close_to_tray() && tray.is_some() {
+                            window.set_visible(false);
+                        } else {
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    } else {
+                        handle_native_action(
+                            action,
+                            &webview,
+                            &native_shell,
+                            &window,
+                            control_flow,
+                        );
+                        sync_webview_layout(&webview, &native_shell, &window);
+                    }
                 }
             }
         }
@@ -1238,7 +1285,16 @@ pub fn run_with_bridge(
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                *control_flow = ControlFlow::Exit;
+                #[cfg(target_os = "windows")]
+                if desktop_settings.close_to_tray() && tray.is_some() {
+                    window.set_visible(false);
+                } else {
+                    *control_flow = ControlFlow::Exit;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             _ => {}
         }
@@ -1280,8 +1336,6 @@ mod tests {
         assert!(!SHELL_STATE_SCRIPT.contains("innerHTML"));
         assert!(!SHELL_STATE_SCRIPT.contains("setItem"));
         assert!(!SHELL_STATE_SCRIPT.contains("atlas-desktop-tabs"));
-        assert!(LOADING_SCREEN_SCRIPT.contains("Atlas Commerce"));
-        assert!(LOADING_SCREEN_SCRIPT.contains("@keyframes atlas-boot-spin"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("atlas-desktop-tabs"));
     }
 
