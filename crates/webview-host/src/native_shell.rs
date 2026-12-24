@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
     FF_DONTCARE, FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ,
     InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, UpdateWindow,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -51,6 +51,13 @@ const ID_HOME: u32 = 102;
 const ID_SETTINGS: u32 = 103;
 const ID_RELOAD: u32 = 104;
 const ID_LOGOUT: u32 = 115;
+const ID_TAB_NEW_GROUP: u32 = 200;
+const ID_TAB_UNGROUP: u32 = 201;
+const ID_TAB_CLOSE: u32 = 202;
+const ID_TAB_GROUP_BASE: u32 = 220;
+const ID_GROUP_TOGGLE: u32 = 300;
+const ID_GROUP_DISSOLVE: u32 = 301;
+const ID_GROUP_COLOR_BASE: u32 = 320;
 const SETTINGS_ROUTE: &str = "/settings?tab=app";
 const MENU_WIDTH_LOGICAL: f64 = 276.0;
 
@@ -58,10 +65,24 @@ const HIT_TAB_BASE: u32 = 1;
 const HIT_CLOSE_BASE: u32 = 1000;
 const HIT_NEW_TAB: u32 = 2000;
 const HIT_HOME: u32 = 2001;
-const HIT_SETTINGS: u32 = 2002;
+const HIT_THEME: u32 = 2002;
 const HIT_RELOAD: u32 = 2003;
 const HIT_OVERFLOW: u32 = 2004;
 const HIT_PROFILE: u32 = 2005;
+const HIT_GROUP_BASE: u32 = 5000;
+const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
+const WM_MBUTTONUP_MSG: u32 = 0x0208;
+const WM_RBUTTONUP_MSG: u32 = 0x0205;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
+const GROUP_COLORS: [(u8, u8, u8); 6] = [
+    (37, 99, 235),
+    (124, 58, 237),
+    (219, 39, 119),
+    (180, 83, 9),
+    (4, 120, 87),
+    (185, 28, 28),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellTheme {
@@ -118,8 +139,64 @@ const fn color(red: u8, green: u8, blue: u8) -> COLORREF {
     COLORREF((red as u32) | ((green as u32) << 8) | ((blue as u32) << 16))
 }
 
+fn group_color(index: usize) -> COLORREF {
+    let (red, green, blue) = GROUP_COLORS[index % GROUP_COLORS.len()];
+    color(red, green, blue)
+}
+
+fn visible_tab_indices(model: &ShellModel) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let mut index = 0;
+    while index < model.tabs.len() {
+        indices.push(index);
+        let group = model.tabs[index].group.and_then(|group| {
+            model
+                .groups
+                .get(group)
+                .map(|entry| (group, entry.collapsed))
+        });
+        if let Some((group_id, true)) = group {
+            index += 1;
+            while index < model.tabs.len() && model.tabs[index].group == Some(group_id) {
+                index += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    indices
+}
+
 /// Non-secret status reported by the preload. It never contains a token,
 /// password, OTP, or vault material.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShellPreferences {
+    pub compact_tabs: bool,
+    pub wheel_cycles_tabs: bool,
+    pub new_tab: String,
+}
+
+impl Default for ShellPreferences {
+    fn default() -> Self {
+        Self {
+            compact_tabs: false,
+            wheel_cycles_tabs: true,
+            new_tab: "dashboard".to_owned(),
+        }
+    }
+}
+
+impl ShellPreferences {
+    fn new_tab_path(&self) -> &'static str {
+        match self.new_tab.as_str() {
+            "products" => "/products",
+            "settings" => SETTINGS_ROUTE,
+            _ => "/dashboard",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShellStatus {
     #[serde(default)]
@@ -132,6 +209,8 @@ pub struct ShellStatus {
     pub role: String,
     #[serde(default)]
     pub authenticated: bool,
+    #[serde(default)]
+    pub prefs: ShellPreferences,
 }
 
 impl Default for ShellStatus {
@@ -142,6 +221,7 @@ impl Default for ShellStatus {
             name: String::new(),
             role: String::new(),
             authenticated: false,
+            prefs: ShellPreferences::default(),
         }
     }
 }
@@ -150,6 +230,14 @@ impl Default for ShellStatus {
 pub struct ShellTab {
     pub path: String,
     pub title: String,
+    pub group: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabGroup {
+    pub name: String,
+    pub color: usize,
+    pub collapsed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +247,7 @@ pub struct ShellModel {
     pub visible: bool,
     pub tabs: Vec<ShellTab>,
     pub active: usize,
+    pub groups: Vec<TabGroup>,
 }
 
 impl ShellModel {
@@ -169,6 +258,7 @@ impl ShellModel {
             visible: false,
             tabs: Vec::new(),
             active: 0,
+            groups: Vec::new(),
         };
         model.apply_status(status);
         model
@@ -186,12 +276,17 @@ impl ShellModel {
             self.visible = false;
             self.tabs.clear();
             self.active = 0;
+            self.groups.clear();
             return was_visible != self.visible;
         }
         let title = route_title(&path);
-        let tab = ShellTab { path, title };
+        let group = self
+            .tabs
+            .get(self.active.min(self.tabs.len().saturating_sub(1)))
+            .and_then(|tab| tab.group);
+        let tab = ShellTab { path, title, group };
         if self.tabs.is_empty() {
-            self.tabs.push(tab);
+            self.tabs.push(ShellTab { group: None, ..tab });
             self.active = 0;
         } else if self.tabs.len() == 1 {
             self.tabs[0] = tab;
@@ -205,10 +300,11 @@ impl ShellModel {
     }
 
     pub fn new_tab(&mut self) -> String {
-        let path = "/dashboard".to_owned();
+        let path = self.status.prefs.new_tab_path().to_owned();
         self.tabs.push(ShellTab {
             title: route_title(&path),
             path: path.clone(),
+            group: None,
         });
         self.active = self.tabs.len() - 1;
         path
@@ -222,9 +318,13 @@ impl ShellModel {
             .unwrap_or_else(|| ShellTab {
                 path: self.status.path.clone(),
                 title: route_title(&self.status.path),
+                group: None,
             });
+        let mut current = current;
+        current.group = None;
         self.tabs = vec![current];
         self.active = 0;
+        self.groups.clear();
     }
 
     pub fn activate_tab(&mut self, index: usize) -> Option<String> {
@@ -247,7 +347,131 @@ impl ShellModel {
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.prune_groups();
         closing_active.then(|| self.tabs[self.active].path.clone())
+    }
+
+    /// Moves a tab into the insertion slot before removal. `drop_slot` is an
+    /// index in the original vector in `0..=len()`.
+    pub fn move_tab(&mut self, from: usize, drop_slot: usize) -> bool {
+        if from >= self.tabs.len() || drop_slot > self.tabs.len() {
+            return false;
+        }
+        let new_index = if drop_slot > from {
+            drop_slot - 1
+        } else {
+            drop_slot
+        };
+        if new_index == from {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(new_index, tab);
+        if self.active == from {
+            self.active = new_index;
+        } else {
+            let mut active = self.active;
+            if from < active {
+                active -= 1;
+            }
+            if new_index <= active {
+                active += 1;
+            }
+            self.active = active.min(self.tabs.len() - 1);
+        }
+        true
+    }
+
+    pub fn create_group_for_tab(&mut self, tab: usize) -> Option<usize> {
+        if tab >= self.tabs.len() {
+            return None;
+        }
+        let group = self.groups.len();
+        self.groups.push(TabGroup {
+            name: format!("Groupe {}", group + 1),
+            color: group % GROUP_COLORS.len(),
+            collapsed: false,
+        });
+        self.tabs[tab].group = Some(group);
+        self.prune_groups();
+        Some(group)
+    }
+
+    pub fn assign_group(&mut self, tab: usize, group: Option<usize>) -> bool {
+        if tab >= self.tabs.len() {
+            return false;
+        }
+        if let Some(group) = group
+            && group >= self.groups.len()
+        {
+            return false;
+        }
+        self.tabs[tab].group = group;
+        self.prune_groups();
+        true
+    }
+
+    pub fn toggle_group(&mut self, group: usize) -> bool {
+        if let Some(entry) = self.groups.get_mut(group) {
+            entry.collapsed = !entry.collapsed;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_group_color(&mut self, group: usize, color: usize) -> bool {
+        if color >= GROUP_COLORS.len() {
+            return false;
+        }
+        if let Some(entry) = self.groups.get_mut(group) {
+            entry.color = color;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn dissolve_group(&mut self, group: usize) -> bool {
+        if group >= self.groups.len() {
+            return false;
+        }
+        self.groups.remove(group);
+        for tab in &mut self.tabs {
+            if tab.group == Some(group) {
+                tab.group = None;
+            } else if let Some(current) = tab.group.as_mut()
+                && *current > group
+            {
+                *current -= 1;
+            }
+        }
+        true
+    }
+
+    fn prune_groups(&mut self) {
+        let mut used = vec![false; self.groups.len()];
+        for tab in &self.tabs {
+            if let Some(group) = tab.group
+                && group < used.len()
+            {
+                used[group] = true;
+            }
+        }
+        let mut remap = vec![None; self.groups.len()];
+        let mut groups = Vec::new();
+        for (old, group) in self.groups.drain(..).enumerate() {
+            if used.get(old).copied().unwrap_or(false) {
+                remap[old] = Some(groups.len());
+                groups.push(group);
+            }
+        }
+        self.groups = groups;
+        for tab in &mut self.tabs {
+            tab.group = tab
+                .group
+                .and_then(|group| remap.get(group).copied().flatten());
+        }
     }
 }
 
@@ -306,8 +530,12 @@ pub enum ShellAction {
     CloseTab(usize),
     Navigate(String),
     Reload,
+    ToggleTheme,
     OpenOverflow,
     OpenProfile,
+    OpenTabMenu(usize),
+    ToggleGroup(usize),
+    OpenGroupMenu(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +551,13 @@ pub enum ShellMenuResult {
     Navigate(String),
     Reload,
     Logout,
+    CreateGroup { tab: usize },
+    AssignGroup { tab: usize, group: usize },
+    UngroupTab { tab: usize },
+    CloseTab(usize),
+    ToggleGroup(usize),
+    SetGroupColor { group: usize, color: usize },
+    DissolveGroup { group: usize },
 }
 
 #[derive(Clone)]
@@ -340,6 +575,15 @@ struct UiLayout {
     hovered: Option<u32>,
     focused: Option<u32>,
     has_focus: bool,
+    drag: Option<TabDrag>,
+}
+
+#[derive(Clone, Copy)]
+struct TabDrag {
+    source: usize,
+    start_x: i32,
+    moved: bool,
+    drop_slot: usize,
 }
 
 struct ToolbarContext {
@@ -383,6 +627,7 @@ impl NativeShell {
                 hovered: None,
                 focused: None,
                 has_focus: false,
+                drag: None,
             }),
             events,
             wake,
@@ -469,6 +714,63 @@ impl NativeShell {
         path
     }
 
+    pub fn move_tab(&self, from: usize, drop_slot: usize) -> bool {
+        let moved = {
+            let mut model = lock(&self.context.model);
+            model.move_tab(from, drop_slot)
+        };
+        if moved {
+            self.invalidate();
+        }
+        moved
+    }
+
+    pub fn create_group_for_tab(&self, tab: usize) -> bool {
+        let created = {
+            let mut model = lock(&self.context.model);
+            model.create_group_for_tab(tab).is_some()
+        };
+        if created {
+            self.invalidate();
+        }
+        created
+    }
+
+    pub fn assign_group(&self, tab: usize, group: Option<usize>) -> bool {
+        let assigned = {
+            let mut model = lock(&self.context.model);
+            model.assign_group(tab, group)
+        };
+        if assigned {
+            self.invalidate();
+        }
+        assigned
+    }
+
+    pub fn toggle_group(&self, group: usize) -> bool {
+        let toggled = lock(&self.context.model).toggle_group(group);
+        if toggled {
+            self.invalidate();
+        }
+        toggled
+    }
+
+    pub fn set_group_color(&self, group: usize, color: usize) -> bool {
+        let changed = lock(&self.context.model).set_group_color(group, color);
+        if changed {
+            self.invalidate();
+        }
+        changed
+    }
+
+    pub fn dissolve_group(&self, group: usize) -> bool {
+        let dissolved = lock(&self.context.model).dissolve_group(group);
+        if dissolved {
+            self.invalidate();
+        }
+        dissolved
+    }
+
     pub fn update_status(&self, status: ShellStatus) -> bool {
         let mut model = lock(&self.context.model);
         let was_visible = model.visible;
@@ -529,6 +831,122 @@ impl NativeShell {
             )
         }?;
         menu_result(command)
+    }
+
+    pub fn open_tab_menu(&self, tab_index: usize) -> Option<ShellMenuResult> {
+        let (tab, groups) = {
+            let model = lock(&self.context.model);
+            let tab = model.tabs.get(tab_index)?.clone();
+            (tab, model.groups.clone())
+        };
+        let mut entries = vec![MenuEntry::Action {
+            id: ID_TAB_NEW_GROUP,
+            label: "Nouveau groupe".to_owned(),
+            icon: None,
+        }];
+        for (group, entry) in groups.iter().enumerate() {
+            entries.push(MenuEntry::Action {
+                id: ID_TAB_GROUP_BASE + group as u32,
+                label: if tab.group == Some(group) {
+                    format!("✓ {}", entry.name)
+                } else {
+                    entry.name.clone()
+                },
+                icon: None,
+            });
+        }
+        if tab.group.is_some() {
+            entries.push(MenuEntry::Action {
+                id: ID_TAB_UNGROUP,
+                label: "Quitter le groupe".to_owned(),
+                icon: None,
+            });
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Action {
+            id: ID_TAB_CLOSE,
+            label: "Fermer l’onglet".to_owned(),
+            icon: Some("\u{E8BB}"),
+        });
+        let command = unsafe {
+            show_custom_menu(
+                self.hwnd,
+                &self.context,
+                ShellAction::OpenTabMenu(tab_index),
+                entries,
+            )
+        }?;
+        match command {
+            ID_TAB_NEW_GROUP => Some(ShellMenuResult::CreateGroup { tab: tab_index }),
+            ID_TAB_UNGROUP => Some(ShellMenuResult::UngroupTab { tab: tab_index }),
+            ID_TAB_CLOSE => Some(ShellMenuResult::CloseTab(tab_index)),
+            command if command >= ID_TAB_GROUP_BASE => Some(ShellMenuResult::AssignGroup {
+                tab: tab_index,
+                group: (command - ID_TAB_GROUP_BASE) as usize,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn open_group_menu(&self, group_index: usize) -> Option<ShellMenuResult> {
+        let group = lock(&self.context.model).groups.get(group_index)?.clone();
+        let mut entries = vec![
+            MenuEntry::Header {
+                initials: "G".to_owned(),
+                title: group.name.clone(),
+                subtitle: "Groupe d’onglets".to_owned(),
+            },
+            MenuEntry::Separator,
+            MenuEntry::Action {
+                id: ID_GROUP_TOGGLE,
+                label: if group.collapsed {
+                    "Déplier le groupe".to_owned()
+                } else {
+                    "Replier le groupe".to_owned()
+                },
+                icon: None,
+            },
+        ];
+        for (color_index, label) in ["Bleu", "Violet", "Rose", "Ambre", "Vert", "Rouge"]
+            .iter()
+            .enumerate()
+        {
+            entries.push(MenuEntry::Action {
+                id: ID_GROUP_COLOR_BASE + color_index as u32,
+                label: if group.color == color_index {
+                    format!("✓ {label}")
+                } else {
+                    (*label).to_owned()
+                },
+                icon: None,
+            });
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Action {
+            id: ID_GROUP_DISSOLVE,
+            label: "Dissoudre le groupe".to_owned(),
+            icon: None,
+        });
+        let command = unsafe {
+            show_custom_menu(
+                self.hwnd,
+                &self.context,
+                ShellAction::OpenGroupMenu(group_index),
+                entries,
+            )
+        }?;
+        match command {
+            ID_GROUP_TOGGLE => Some(ShellMenuResult::ToggleGroup(group_index)),
+            ID_GROUP_DISSOLVE => Some(ShellMenuResult::DissolveGroup { group: group_index }),
+            command if command >= ID_GROUP_COLOR_BASE => {
+                let color = (command - ID_GROUP_COLOR_BASE) as usize;
+                (color < GROUP_COLORS.len()).then_some(ShellMenuResult::SetGroupColor {
+                    group: group_index,
+                    color,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -747,6 +1165,18 @@ fn layout_menu_items(entries: &[MenuEntry], width: i32, scale: f64) -> (Vec<RECT
     (rects, y + pad)
 }
 
+fn anchor_matches(open: &ShellAction, hit: &ShellAction) -> bool {
+    if open == hit {
+        return true;
+    }
+    match (open, hit) {
+        (ShellAction::OpenTabMenu(tab), ShellAction::ActivateTab(index))
+        | (ShellAction::OpenTabMenu(tab), ShellAction::CloseTab(index)) => tab == index,
+        (ShellAction::OpenGroupMenu(group), ShellAction::ToggleGroup(index)) => group == index,
+        _ => false,
+    }
+}
+
 unsafe fn show_custom_menu(
     owner: HWND,
     owner_context: &ToolbarContext,
@@ -754,6 +1184,10 @@ unsafe fn show_custom_menu(
     entries: Vec<MenuEntry>,
 ) -> Option<u32> {
     unsafe {
+        let left_aligned = matches!(
+            open_action,
+            ShellAction::OpenTabMenu(_) | ShellAction::OpenGroupMenu(_)
+        );
         let (palette, scale, anchor) = {
             let palette = lock(&owner_context.model).theme.palette();
             let ui = lock(&owner_context.ui);
@@ -763,7 +1197,7 @@ unsafe fn show_custom_menu(
                 ui.hits
                     .iter()
                     .rev()
-                    .find(|hit| hit.action == open_action)
+                    .find(|hit| anchor_matches(&open_action, &hit.action))
                     .map(|hit| hit.rect),
             )
         };
@@ -773,7 +1207,7 @@ unsafe fn show_custom_menu(
         let height = (*menu_ptr).height;
         let mut point = POINT { x: 0, y: 0 };
         if let Some(rect) = anchor {
-            point.x = rect.right;
+            point.x = if left_aligned { rect.left } else { rect.right };
             point.y = rect.bottom + px(4.0, scale);
         } else {
             let _ = GetCursorPos(&mut point);
@@ -783,7 +1217,12 @@ unsafe fn show_custom_menu(
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(width);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(height);
-        let x = (point.x - width).clamp(vx, (vx + vw - width).max(vx));
+        let raw_x = if left_aligned {
+            point.x
+        } else {
+            point.x - width
+        };
+        let x = raw_x.clamp(vx, (vx + vw - width).max(vx));
         let mut y = point.y;
         if y + height > vy + vh {
             y = (point.y - height - px(48.0, scale)).max(vy);
@@ -1173,10 +1612,25 @@ unsafe extern "system" fn window_proc(
             WM_GETDLGCODE => LRESULT((DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTTAB) as isize),
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse_position(lparam);
-                if let Some(id) = hit_test(context, x, y).map(|hit| hit.id) {
+                let hit = hit_test(context, x, y);
+                if let Some(hit) = &hit {
                     let mut ui = lock(&context.ui);
-                    ui.focused = Some(id);
+                    ui.focused = Some(hit.id);
                     ui.has_focus = true;
+                    if let ShellAction::ActivateTab(index) = &hit.action {
+                        ui.drag = Some(TabDrag {
+                            source: *index,
+                            start_x: x,
+                            moved: false,
+                            drop_slot: *index,
+                        });
+                    }
+                }
+                if hit
+                    .as_ref()
+                    .is_some_and(|hit| matches!(&hit.action, ShellAction::ActivateTab(_)))
+                {
+                    let _ = SetCapture(hwnd);
                 }
                 let _ = SetFocus(Some(hwnd));
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1191,6 +1645,26 @@ unsafe extern "system" fn window_proc(
                     dwHoverTime: 0,
                 };
                 let _ = TrackMouseEvent(&mut track);
+                let drag_moved = {
+                    let mut ui = lock(&context.ui);
+                    if let Some(mut drag) = ui.drag {
+                        if (x - drag.start_x).abs() >= px(4.0, ui.scale) {
+                            drag.moved = true;
+                        }
+                        if drag.moved {
+                            drag.drop_slot = tab_drop_slot(&ui, x);
+                        }
+                        let moved = drag.moved;
+                        ui.drag = Some(drag);
+                        moved
+                    } else {
+                        false
+                    }
+                };
+                if drag_moved {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 let id = hit_test(context, x, y).map(|hit| hit.id);
                 let changed = {
                     let mut ui = lock(&context.ui);
@@ -1261,8 +1735,101 @@ unsafe extern "system" fn window_proc(
             }
             WM_LBUTTONUP => {
                 let (x, y) = mouse_position(lparam);
+                let drag = lock(&context.ui).drag.take();
+                if let Some(drag) = drag {
+                    let _ = ReleaseCapture();
+                    if drag.moved {
+                        let moved = {
+                            let mut model = lock(&context.model);
+                            model.move_tab(drag.source, drag.drop_slot)
+                        };
+                        if moved {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                }
                 if let Some(action) = hit_test(context, x, y).map(|hit| hit.action.clone()) {
                     let _ = context.events.send(ShellEvent::Action(action));
+                    let _ = context.wake.send_event(());
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED_MSG => {
+                lock(&context.ui).drag = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_MBUTTONUP_MSG => {
+                let (x, y) = mouse_position(lparam);
+                let index = hit_test(context, x, y).and_then(|hit| match hit.action {
+                    ShellAction::ActivateTab(index) | ShellAction::CloseTab(index) => Some(index),
+                    _ => None,
+                });
+                if let Some(index) = index {
+                    let _ = context
+                        .events
+                        .send(ShellEvent::Action(ShellAction::CloseTab(index)));
+                    let _ = context.wake.send_event(());
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP_MSG => {
+                let (x, y) = mouse_position(lparam);
+                let action = hit_test(context, x, y).and_then(|hit| match hit.action {
+                    ShellAction::ActivateTab(index) | ShellAction::CloseTab(index) => {
+                        Some(ShellAction::OpenTabMenu(index))
+                    }
+                    ShellAction::ToggleGroup(group) => Some(ShellAction::OpenGroupMenu(group)),
+                    _ => None,
+                });
+                if let Some(action) = action {
+                    let _ = context.events.send(ShellEvent::Action(action));
+                    let _ = context.wake.send_event(());
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL_MSG | WM_MOUSEHWHEEL_MSG => {
+                let mut point = POINT {
+                    x: (lparam.0 as i16) as i32,
+                    y: (((lparam.0 as u32) >> 16) as i16) as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut point);
+                let mut client = RECT::default();
+                let inside = GetClientRect(hwnd, &mut client).is_ok()
+                    && point.x >= 0
+                    && point.y >= 0
+                    && point.x < client.right
+                    && point.y < client.bottom;
+                if !inside {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                if delta == 0 {
+                    return LRESULT(0);
+                }
+                let target = {
+                    let model = lock(&context.model);
+                    if !model.status.prefs.wheel_cycles_tabs || model.tabs.len() < 2 {
+                        None
+                    } else {
+                        let step = if msg == WM_MOUSEWHEEL_MSG {
+                            if delta > 0 { -1 } else { 1 }
+                        } else if delta > 0 {
+                            1
+                        } else {
+                            -1
+                        };
+                        Some(
+                            (model.active as i32 + step).rem_euclid(model.tabs.len() as i32)
+                                as usize,
+                        )
+                    }
+                };
+                if let Some(index) = target {
+                    let _ = context
+                        .events
+                        .send(ShellEvent::Action(ShellAction::ActivateTab(index)));
                     let _ = context.wake.send_event(());
                 }
                 LRESULT(0)
@@ -1294,6 +1861,18 @@ fn hit_test(context: &ToolbarContext, x: i32, y: i32) -> Option<HitRegion> {
         .cloned()
 }
 
+fn tab_drop_slot(ui: &UiLayout, x: i32) -> usize {
+    let mut slot = 0;
+    for hit in &ui.hits {
+        if matches!(&hit.action, ShellAction::ActivateTab(_))
+            && x >= (hit.rect.left + hit.rect.right) / 2
+        {
+            slot += 1;
+        }
+    }
+    slot
+}
+
 unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
     unsafe {
         let mut paint_struct = PAINTSTRUCT::default();
@@ -1310,9 +1889,9 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
         let old_bitmap = SelectObject(memory, HGDIOBJ(bitmap.0));
         let (model, ui) = (lock(&context.model).clone(), {
             let ui = lock(&context.ui);
-            (ui.scale, ui.hovered, ui.focused, ui.has_focus)
+            (ui.scale, ui.hovered, ui.focused, ui.has_focus, ui.drag)
         });
-        let (scale, hovered, focused, has_focus) = ui;
+        let (scale, hovered, focused, has_focus, drag) = ui;
         let palette = model.theme.palette();
         fill(memory, 0, 0, width, height, palette.paper);
         fill(
@@ -1325,7 +1904,8 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
         );
         let mut hits = Vec::new();
         draw_chrome(
-            memory, &model, palette, width, height, scale, hovered, focused, has_focus, &mut hits,
+            memory, &model, palette, width, height, scale, hovered, focused, has_focus, drag,
+            &mut hits,
         );
         {
             let mut ui = lock(&context.ui);
@@ -1504,6 +2084,7 @@ unsafe fn draw_chrome(
     hovered: Option<u32>,
     focused: Option<u32>,
     has_focus: bool,
+    drag: Option<TabDrag>,
     hits: &mut Vec<HitRegion>,
 ) {
     unsafe {
@@ -1530,7 +2111,7 @@ unsafe fn draw_chrome(
         let inner_gap = px(6.0, scale);
         let profile_width = profile_pad * 2 + avatar_size + inner_gap + label_width;
         let action_gap = tiny_gap;
-        let action_count = 4; // home, settings, refresh, overflow
+        let action_count = 4; // home, theme, refresh, overflow
         let actions_width = action_count * (button_size + action_gap) + profile_width;
         let group_left = (width - pad - actions_width).max(pad);
         let separator_x = group_left - px(8.0, scale);
@@ -1547,15 +2128,22 @@ unsafe fn draw_chrome(
         let tab_y = ((height - tab_height) / 2).max(0);
         let strip_right = separator_x - px(8.0, scale);
         let available = (strip_right - pad).max(1);
-        let tab_count = model.tabs.len().max(1) as i32;
+        let visible_tabs = visible_tab_indices(model);
+        let tab_count = visible_tabs.len().max(1) as i32;
+        let max_tab_width = if model.status.prefs.compact_tabs {
+            px(160.0, scale)
+        } else {
+            px(200.0, scale)
+        };
         let tab_width = if model.tabs.is_empty() {
             0
         } else {
             ((available - plus_size - tab_gap - tab_gap * (tab_count - 1)) / tab_count)
-                .clamp(px(72.0, scale), px(200.0, scale))
+                .clamp(px(72.0, scale), max_tab_width)
         };
         let mut x = pad;
-        for (index, tab) in model.tabs.iter().enumerate() {
+        for index in visible_tabs {
+            let tab = &model.tabs[index];
             if x + tab_width > strip_right {
                 break;
             }
@@ -1568,6 +2156,55 @@ unsafe fn draw_chrome(
                 right: x + tab_width,
                 bottom: tab_y + tab_height,
             };
+            let collapsed_group = tab
+                .group
+                .and_then(|group| model.groups.get(group).map(|entry| (group, entry)))
+                .filter(|(_, entry)| entry.collapsed);
+            if let Some((group_id, group)) = collapsed_group {
+                let group_active = model.tabs.iter().enumerate().any(|(tab_index, tab)| {
+                    tab_index == model.active && tab.group == Some(group_id)
+                });
+                let group_color = group_color(group.color);
+                rounded_fill(hdc, &rect, tab_radius, group_color);
+                if group_active {
+                    let accent_h = px(2.0, scale).max(1);
+                    fill(
+                        hdc,
+                        rect.left + px(4.0, scale),
+                        rect.bottom - accent_h,
+                        rect.right - px(4.0, scale),
+                        rect.bottom,
+                        palette.accent,
+                    );
+                }
+                let count = model
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.group == Some(group_id))
+                    .count();
+                let label = format!("{} ({count})", group.name);
+                let text_rect = RECT {
+                    left: rect.left + px(9.0, scale),
+                    top: rect.top,
+                    right: rect.right - px(7.0, scale),
+                    bottom: rect.bottom,
+                };
+                text(
+                    hdc,
+                    &label,
+                    &text_rect,
+                    fonts.semibold,
+                    color(255, 255, 255),
+                    text_flags,
+                );
+                hits.push(HitRegion {
+                    id: HIT_GROUP_BASE + group_id as u32,
+                    rect,
+                    action: ShellAction::ToggleGroup(group_id),
+                });
+                x += tab_width + tab_gap;
+                continue;
+            }
             let tab_hovered = hovered == Some(tab_id) || hovered == Some(close_id);
             if active {
                 rounded_fill(hdc, &rect, tab_radius, palette.background);
@@ -1585,8 +2222,56 @@ unsafe fn draw_chrome(
                 rounded_fill(hdc, &rect, tab_radius, palette.hover);
             }
             let closable = model.tabs.len() > 1;
+            let group = tab
+                .group
+                .and_then(|group| model.groups.get(group).map(|value| (group, value)));
+            let group_start =
+                group.is_some() && (index == 0 || model.tabs[index - 1].group != tab.group);
+            let mut title_left = rect.left + px(9.0, scale);
+            let mut group_hit: Option<(u32, RECT, usize)> = None;
+            if let Some((group_id, group)) = group {
+                let group_color = group_color(group.color);
+                if group_start {
+                    let pill_width = (text_width(hdc, &group.name, fonts.caption)
+                        + px(12.0, scale))
+                    .min(px(92.0, scale));
+                    let pill = RECT {
+                        left: rect.left + px(5.0, scale),
+                        top: rect.top + px(5.0, scale),
+                        right: rect.left + px(5.0, scale) + pill_width,
+                        bottom: rect.bottom - px(5.0, scale),
+                    };
+                    rounded_fill(hdc, &pill, px(4.0, scale), group_color);
+                    let pill_text = RECT {
+                        left: pill.left + px(5.0, scale),
+                        top: pill.top,
+                        right: pill.right - px(5.0, scale),
+                        bottom: pill.bottom,
+                    };
+                    text(
+                        hdc,
+                        &group.name,
+                        &pill_text,
+                        fonts.caption,
+                        color(255, 255, 255),
+                        text_flags,
+                    );
+                    title_left = pill.right + px(6.0, scale);
+                    group_hit = Some((HIT_GROUP_BASE + group_id as u32, pill, group_id));
+                } else {
+                    let dot = px(6.0, scale);
+                    let dot_rect = RECT {
+                        left: rect.left + px(9.0, scale),
+                        top: rect.top + (tab_height - dot) / 2,
+                        right: rect.left + px(9.0, scale) + dot,
+                        bottom: rect.top + (tab_height - dot) / 2 + dot,
+                    };
+                    rounded_fill(hdc, &dot_rect, dot / 2, group_color);
+                    title_left = rect.left + px(21.0, scale);
+                }
+            }
             let text_rect = RECT {
-                left: rect.left + px(9.0, scale),
+                left: title_left,
                 top: rect.top,
                 right: rect.right
                     - if closable {
@@ -1617,6 +2302,13 @@ unsafe fn draw_chrome(
                 rect,
                 action: ShellAction::ActivateTab(index),
             });
+            if let Some((id, rect, group_id)) = group_hit {
+                hits.push(HitRegion {
+                    id,
+                    rect,
+                    action: ShellAction::ToggleGroup(group_id),
+                });
+            }
             if closable {
                 let close = RECT {
                     left: rect.right - px(25.0, scale),
@@ -1696,9 +2388,13 @@ unsafe fn draw_chrome(
                 ShellAction::Navigate("/dashboard".to_owned()),
             ),
             (
-                HIT_SETTINGS,
-                "\u{E713}",
-                ShellAction::Navigate(SETTINGS_ROUTE.to_owned()),
+                HIT_THEME,
+                if model.theme == ShellTheme::Dark {
+                    "\u{E706}"
+                } else {
+                    "\u{E708}"
+                },
+                ShellAction::ToggleTheme,
             ),
             (HIT_RELOAD, "\u{E72C}", ShellAction::Reload),
             (HIT_OVERFLOW, "\u{E712}", ShellAction::OpenOverflow),
@@ -1799,6 +2495,38 @@ unsafe fn draw_chrome(
                 px(1.5, scale).max(1),
             );
         }
+        if let Some(drag) = drag
+            && drag.moved
+        {
+            let mut tab_rects: Vec<(usize, RECT)> = hits
+                .iter()
+                .filter_map(|hit| match hit.action {
+                    ShellAction::ActivateTab(index) => Some((index, hit.rect)),
+                    _ => None,
+                })
+                .collect();
+            tab_rects.sort_by_key(|(index, _)| *index);
+            if let Some((_, first)) = tab_rects.first() {
+                let marker_x = if drag.drop_slot == 0 {
+                    first.left - px(2.0, scale)
+                } else if let Some((_, rect)) = tab_rects.get(drag.drop_slot) {
+                    rect.left - px(1.0, scale)
+                } else {
+                    tab_rects
+                        .last()
+                        .map(|(_, rect)| rect.right + px(1.0, scale))
+                        .unwrap_or(first.left)
+                };
+                fill(
+                    hdc,
+                    marker_x,
+                    tab_y,
+                    marker_x + px(2.0, scale).max(1),
+                    tab_y + tab_height,
+                    palette.accent,
+                );
+            }
+        }
         fonts.delete();
     }
 }
@@ -1814,6 +2542,7 @@ mod tests {
             name: "Owner Démo".to_owned(),
             role: "owner".to_owned(),
             authenticated,
+            prefs: ShellPreferences::default(),
         }
     }
 
@@ -1829,7 +2558,8 @@ mod tests {
             model.tabs,
             vec![ShellTab {
                 path: "/dashboard".into(),
-                title: "Tableau de bord".into()
+                title: "Tableau de bord".into(),
+                group: None,
             }]
         );
         assert_eq!(model.active, 0);
@@ -1930,6 +2660,84 @@ mod tests {
         assert_eq!(dark.ink, color(228, 228, 231));
         assert_eq!(dark.line, color(48, 48, 54));
         assert_eq!(dark.accent, color(228, 228, 231));
+    }
+
+    #[test]
+    fn tabs_can_be_reordered_and_the_active_tab_follows() {
+        let mut model = ShellModel::new(status("/dashboard", true));
+        model.new_tab();
+        model.apply_status(status("/products", true));
+        model.new_tab();
+        model.apply_status(status("/settings?tab=app", true));
+        assert_eq!(
+            model
+                .tabs
+                .iter()
+                .map(|tab| tab.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/dashboard", "/products", "/settings?tab=app"]
+        );
+        assert!(model.move_tab(0, 3));
+        assert_eq!(model.active, 1);
+        assert_eq!(model.tabs[0].path, "/products");
+        assert_eq!(model.tabs[1].path, "/settings?tab=app");
+        assert_eq!(model.tabs[2].path, "/dashboard");
+        model.activate_tab(0);
+        assert!(model.move_tab(0, 2));
+        assert_eq!(model.active, 1);
+        assert_eq!(model.tabs[1].path, "/products");
+    }
+
+    #[test]
+    fn tabs_can_be_grouped_ungrouped_and_pruned() {
+        let mut model = ShellModel::new(status("/dashboard", true));
+        model.new_tab();
+        model.apply_status(status("/products", true));
+        assert_eq!(model.create_group_for_tab(0), Some(0));
+        assert_eq!(model.create_group_for_tab(1), Some(1));
+        assert_eq!(model.groups[0].name, "Groupe 1");
+        assert_eq!(model.groups[1].color, 1);
+        assert!(model.assign_group(1, Some(0)));
+        assert_eq!(model.tabs[1].group, Some(0));
+        assert_eq!(model.close_tab(1).as_deref(), Some("/dashboard"));
+        assert_eq!(model.groups.len(), 1);
+        assert!(model.assign_group(0, None));
+        model.prune_groups();
+        assert!(model.groups.is_empty());
+    }
+
+    #[test]
+    fn shell_preferences_control_new_tab_destination_and_roundtrip() {
+        let mut model = ShellModel::new(status("/dashboard", true));
+        model.status.prefs.new_tab = "products".to_owned();
+        assert_eq!(model.new_tab(), "/products");
+        let parsed: ShellStatus = serde_json::from_str(
+            r#"{"path":"/dashboard","theme":"light","prefs":{"compactTabs":true,"wheelCyclesTabs":false,"newTab":"settings"}}"#,
+        )
+        .unwrap();
+        assert!(parsed.prefs.compact_tabs);
+        assert!(!parsed.prefs.wheel_cycles_tabs);
+        assert_eq!(parsed.prefs.new_tab_path(), SETTINGS_ROUTE);
+        assert!(ShellPreferences::default().wheel_cycles_tabs);
+    }
+
+    #[test]
+    fn collapsed_groups_render_as_one_pill_and_dissolve_restores_members() {
+        let mut model = ShellModel::new(status("/dashboard", true));
+        model.new_tab();
+        model.apply_status(status("/products", true));
+        let group = model.create_group_for_tab(0).expect("group");
+        assert!(model.assign_group(1, Some(group)));
+        assert_eq!(visible_tab_indices(&model), vec![0, 1]);
+        assert!(model.toggle_group(group));
+        assert_eq!(visible_tab_indices(&model), vec![0]);
+        assert!(model.toggle_group(group));
+        assert_eq!(visible_tab_indices(&model), vec![0, 1]);
+        assert!(model.set_group_color(group, 2));
+        assert_eq!(model.groups[0].color, 2);
+        assert!(model.dissolve_group(group));
+        assert!(model.groups.is_empty());
+        assert!(model.tabs.iter().all(|tab| tab.group.is_none()));
     }
 
     #[test]

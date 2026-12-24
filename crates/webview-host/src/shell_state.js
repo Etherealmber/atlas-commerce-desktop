@@ -1,10 +1,25 @@
 // Non-visual state reporter for the native Rust shell. It never creates DOM or
 // touches credentials; the tab bar and menus are drawn by native_shell.rs.
 (() => {
+  try { document.documentElement.classList.add("atlas-native-shell"); } catch { /* older engine */ }
   let last = "";
+  const readShellPrefs = () => {
+    const fallback = { compactTabs: false, wheelCyclesTabs: true, newTab: "dashboard" };
+    try {
+      const raw = JSON.parse(localStorage.getItem("atlas-shell-preferences-v1") || "{}");
+      return {
+        compactTabs: raw?.compactTabs === true,
+        wheelCyclesTabs: raw?.wheelCyclesTabs !== false,
+        newTab: ["dashboard", "products", "settings"].includes(raw?.newTab) ? raw.newTab : fallback.newTab,
+      };
+    } catch { return fallback; }
+  };
   const report = () => {
     try {
       const root = document.documentElement;
+      if (!root.classList.contains("atlas-native-shell")) {
+        root.classList.add("atlas-native-shell");
+      }
       const name = (localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "").trim();
       const authenticated = !!document.querySelector(".ac-topbar-user-btn") || !!localStorage.getItem("stock_auth_user");
       const state = {
@@ -13,6 +28,7 @@
         name: name.slice(0, 120),
         role: (localStorage.getItem("stock_role") || "").trim().slice(0, 60),
         authenticated,
+        prefs: readShellPrefs(),
       };
       const text = JSON.stringify(state);
       if (text === last) return;
@@ -31,6 +47,7 @@
   window.addEventListener("online", report);
   window.addEventListener("offline", report);
   window.addEventListener("atlas-profile-changed", report);
+  window.addEventListener("atlas-shell-prefs-changed", report);
   window.setInterval(report, 300);
   try {
     new MutationObserver(report).observe(document.documentElement, {

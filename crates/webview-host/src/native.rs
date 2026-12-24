@@ -296,6 +296,7 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     if (Object.prototype.hasOwnProperty.call(authenticated, "token")) throw new Error("token_exposed_to_frontend");
     assertNoTokenStorage();
     if (document.querySelector("#atlas-desktop-tabs, #atlas-desktop-settings, .atlas-desktop-chrome-menu")) throw new Error("js_chrome_still_injected");
+    await waitFor(() => document.documentElement.classList.contains("atlas-native-shell") && getComputedStyle(document.querySelector(".ac-desktop-dock")).display === "none", 5000, "native_shell_single_topbar");
     const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
     if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
     const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
@@ -310,10 +311,13 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     const routeBeforeAppSettings = location.pathname + location.search;
     window.history.pushState(null, "", "/settings?tab=app");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    const appSettings = await waitFor(() => document.querySelector('[data-atlas-desktop-settings="true"]'), 12000, "desktop_app_settings_visible");
+    const appSettings = await waitFor(() => {
+      const panel = document.querySelector('[data-atlas-desktop-settings="true"]');
+      return panel && panel.textContent?.includes("Télécharger automatiquement") ? panel : null;
+    }, 12000, "desktop_app_settings_visible");
     if (!appSettings.offsetParent) throw new Error("desktop_app_settings_hidden");
     if (!appSettings.textContent?.includes("Paramètres de l’application") || !appSettings.textContent?.includes("Télécharger automatiquement")) throw new Error("desktop_app_settings_content_missing");
-    if (appSettings.querySelectorAll('input[type="checkbox"]').length < 3) throw new Error("desktop_app_settings_controls_missing");
+    if (appSettings.querySelectorAll('input[type="checkbox"]').length < 5 || !appSettings.querySelector('select[aria-label="Page d’ouverture d’un nouvel onglet"]')) throw new Error("desktop_app_settings_controls_missing");
     if (!document.querySelector('[data-atlas-settings-panel="app"]')) throw new Error("desktop_app_settings_panel_not_active");
     window.history.pushState(null, "", routeBeforeAppSettings);
     window.dispatchEvent(new PopStateEvent("popstate"));
@@ -615,6 +619,12 @@ fn webview_bounds(window: &tao::window::Window, chrome_visible: bool) -> Rect {
 #[cfg(target_os = "windows")]
 fn sync_webview_layout(webview: &wry::WebView, shell: &NativeShell, window: &tao::window::Window) {
     let size = window.inner_size();
+    // Minimizing a Tao window reports a zero-sized client. Keep the last
+    // visible bounds instead of squeezing both children into a 1x1 mobile
+    // shell viewport; Windows will report the restored size again.
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
     shell.resize(size.width as i32, size.height as i32, window.scale_factor());
     let _ = webview.set_bounds(webview_bounds(window, shell.visible()));
 }
@@ -631,6 +641,13 @@ fn navigate_webview(webview: &wry::WebView, path: &str) {
 #[cfg(target_os = "windows")]
 fn reload_webview(webview: &wry::WebView) {
     let _ = webview.evaluate_script("window.location.reload();");
+}
+
+#[cfg(target_os = "windows")]
+fn toggle_webview_theme(webview: &wry::WebView) {
+    let _ = webview.evaluate_script(
+        "document.querySelector('.ac-desktop-dock [data-theme-toggle]')?.click();",
+    );
 }
 
 #[cfg(target_os = "windows")]
@@ -660,6 +677,29 @@ fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &N
         ShellMenuResult::Navigate(path) => navigate_webview(webview, &path),
         ShellMenuResult::Reload => reload_webview(webview),
         ShellMenuResult::Logout => logout_webview(webview),
+        ShellMenuResult::CreateGroup { tab } => {
+            shell.create_group_for_tab(tab);
+        }
+        ShellMenuResult::AssignGroup { tab, group } => {
+            shell.assign_group(tab, Some(group));
+        }
+        ShellMenuResult::UngroupTab { tab } => {
+            shell.assign_group(tab, None);
+        }
+        ShellMenuResult::CloseTab(index) => {
+            if let Some(path) = shell.close_tab(index) {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellMenuResult::ToggleGroup(group) => {
+            shell.toggle_group(group);
+        }
+        ShellMenuResult::SetGroupColor { group, color } => {
+            shell.set_group_color(group, color);
+        }
+        ShellMenuResult::DissolveGroup { group } => {
+            shell.dissolve_group(group);
+        }
     }
 }
 
@@ -682,6 +722,7 @@ fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &Nat
         }
         ShellAction::Navigate(path) => navigate_webview(webview, &path),
         ShellAction::Reload => reload_webview(webview),
+        ShellAction::ToggleTheme => toggle_webview_theme(webview),
         ShellAction::OpenOverflow => {
             if let Some(result) = shell.open_overflow_menu() {
                 handle_native_menu(result, webview, shell);
@@ -689,6 +730,19 @@ fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &Nat
         }
         ShellAction::OpenProfile => {
             if let Some(result) = shell.open_profile_menu() {
+                handle_native_menu(result, webview, shell);
+            }
+        }
+        ShellAction::OpenTabMenu(index) => {
+            if let Some(result) = shell.open_tab_menu(index) {
+                handle_native_menu(result, webview, shell);
+            }
+        }
+        ShellAction::ToggleGroup(group) => {
+            shell.toggle_group(group);
+        }
+        ShellAction::OpenGroupMenu(group) => {
+            if let Some(result) = shell.open_group_menu(group) {
                 handle_native_menu(result, webview, shell);
             }
         }
@@ -795,6 +849,7 @@ pub fn run_with_bridge(
             name: _initial_name.clone(),
             role: _initial_role.clone(),
             authenticated: _initial_authenticated,
+            prefs: Default::default(),
         });
         let initial_size = window.inner_size();
         NativeShell::create(
@@ -821,9 +876,16 @@ pub fn run_with_bridge(
 
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
-    let base_script = format!(
-        "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
-    );
+    // The native toolbar is a Windows Win32 shell. macOS keeps the web
+    // document's own floating top bar as its fallback, so only Windows opts
+    // into the `atlas-native-shell` layout mode.
+    let base_script = if cfg!(target_os = "windows") {
+        format!(
+            "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
+        )
+    } else {
+        format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}")
+    };
     let script = match (smoke_test, extra_smoke_script) {
         (_, Some(extra)) => format!("{base_script}\n{extra}"),
         (true, None) => format!("{base_script}\n{SMOKE_SCRIPT}"),
@@ -1187,6 +1249,7 @@ mod tests {
             name: "Owner".to_owned(),
             role: "owner".to_owned(),
             authenticated,
+            prefs: Default::default(),
         };
         for path in ["/", "", "/welcome", "/home", "/landing", "/?promo=android"] {
             assert!(should_route_to_dashboard(&status(path, true)), "{path}");
