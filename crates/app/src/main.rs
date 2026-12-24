@@ -247,7 +247,7 @@ fn main() -> eframe::Result<()> {
 
     // The packaged Windows/macOS entry point is the local Wry WebView shell.
     // It needs a configured HTTPS server and the bundled verified web-dist
-    // produced from the pinned web submodule. If any prerequisite is absent,
+    // produced from the external web core. If any prerequisite is absent,
     // report the explicit reason and continue into the egui fallback rather
     // than pretending that a WebView was mounted.
     #[cfg(any(target_os = "windows", target_os = "macos"))]

@@ -30,9 +30,10 @@ offline mode or used to claim web parity.
 
 ## UI parity strategy
 
-The target is the exact pinned `web/atlas-commerce` React + Vite `dist/` bundle
-rendered in a Rust WebView shell, not a native rewrite of web buttons, settings,
-tokens or menus. Rust provides the backend and typed IPC, vault, storage, sync
+The target is the compiled web core React + Vite bundle in
+`crates/webview-host/web-dist`, rendered in a Rust WebView shell, not a native
+rewrite of web buttons, settings, tokens or menus. Rust provides the backend and
+typed IPC, vault, storage, sync
 and OS integration. Local packaged assets, a restricted origin and CSP, and a
 validated IPC boundary are prerequisites. This slice adds a bounded local
 bundle resolver (`atlas_core::web_dist`) and promotes the Wry host to the
@@ -43,8 +44,8 @@ bundle or a WebView start failure all report an explicit reason and use the
 egui/fastframe fallback instead. Linux stays egui at compile time: Wry's
 GTK/WebKit2GTK 4.1 backend is not installed across the current CI and CodeQL
 Linux setup, so the Linux host binary prints that fact and exits rather than
-faking a WebView. The web submodule and the committed
-`crates/webview-host/web-dist` resources are the verified bundle for merged
+faking a WebView. The committed `crates/webview-host/web-dist` resources are
+the verified compiled bundle for merged
 web-core PR #365 at `2d13e5fa609a0f6c1b7c8ffd1c27d5dd34386c3a`. Using the same
 bundle is intended to preserve UI behavior, not evidence of 100% parity until
 packaged platform behavior and interactions are measured. The existing egui

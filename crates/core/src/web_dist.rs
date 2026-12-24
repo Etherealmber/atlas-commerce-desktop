@@ -1,4 +1,4 @@
-//! Bounded local serving rules for the pinned `web/atlas-commerce` Vite bundle.
+//! Bounded local serving rules for the compiled web core Vite bundle.
 //!
 //! This module only maps request paths to files beneath a verified directory.
 //! It does not create a WebView, register a custom scheme or authenticate a

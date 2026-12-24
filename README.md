@@ -1,9 +1,9 @@
 # Atlas Commerce Desktop
 
 A Rust desktop client for Atlas Commerce on Windows, macOS and Linux. The
-current application uses egui and connects to a configured Atlas server. The
-web application is included as a pinned Git submodule for future integration; it
-is not yet the running desktop interface.
+Windows and macOS builds run the Atlas web core in a Rust Wry WebView shell;
+Linux keeps the egui fallback. The web core is maintained in its own repository
+and delivered here as the compiled `crates/webview-host/web-dist` bundle.
 
 ## Current status
 
@@ -17,16 +17,13 @@ vault where supported; do not store secrets in the local SQLite database.
 ## Source checkout
 
 ```sh
-git clone --recurse-submodules https://github.com/Etherealmber/atlas-commerce-desktop.git
+git clone https://github.com/Etherealmber/atlas-commerce-desktop.git
 cd atlas-commerce-desktop
-# For an existing checkout:
-git submodule update --init --recursive
 ```
 
-The web repository is pinned at `web/atlas-commerce` to commit
-`552de7acf7ca491c8cbc7f791afb03bcac668551`. It is a source reference, not a
-bundled or audited offline frontend. No web assets are loaded by the desktop
-from this submodule today.
+The web UI is maintained in the separate `Etherealmber/atlas-commerce` web core
+repository and delivered here as the compiled `crates/webview-host/web-dist`
+bundle. Web source is not vendored in this repository.
 
 ## Build and verification
 

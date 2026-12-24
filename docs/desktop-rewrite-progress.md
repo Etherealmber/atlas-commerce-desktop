@@ -1,10 +1,10 @@
 # Desktop rewrite status
 
-The application currently runs the existing Rust/egui interface. The web source
-is pinned as a submodule but is not packaged or embedded. Visual and behavioral
-parity has not been established. Native authentication building blocks remain
-partially integrated; do not assume every v3 flow or server capability is
-available or deployed.
+Windows and macOS run the compiled Atlas web core in the Rust Wry shell; Linux
+keeps the egui fallback. The compiled bundle is packaged at
+`crates/webview-host/web-dist`; web source is maintained in its separate
+repository. Native authentication building blocks remain partially integrated;
+do not assume every v3 flow or server capability is available or deployed.
 
 The SQLite foundation is experimental, plaintext and disconnected from the
 application. Offline startup, domain CRUD, secure file handling, backup and

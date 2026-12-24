@@ -1,9 +1,10 @@
 # Packaging and releases
 
-The egui application is built for Windows, macOS and Linux. Packaging inputs
+The desktop application is built for Windows, macOS and Linux. Packaging inputs
 are in `packaging/` and `native-packages.yaml`; CI validates the configuration
-without publishing a release. The web submodule is source material only and is
-not included as an embedded frontend or verified for offline boot.
+without publishing a release. The compiled web core bundle at
+`crates/webview-host/web-dist` is included in desktop packages; web source is
+not vendored here.
 
 `.github/workflows/release.yml` defines the release process. Its production
 channel accepts stable `vX.Y.Z` versions and promotes published releases to

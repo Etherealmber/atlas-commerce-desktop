@@ -4,7 +4,7 @@
 //! It carries credentials only in the in-memory login/OTP request and never
 //! returns a session token to the frontend. Rust remains responsible for
 //! origin checks, limits, error mapping, OS-vault storage and logging policy.
-//! The pinned `web/atlas-commerce` adapter uses these operations from the real
+//! The web core desktop adapter uses these operations from the real
 //! login/OTP UI and reads only the token-free session projection. A separate
 //! Rust-managed `/api/` proxy injects the vault token for authenticated API
 //! calls; these shapes still never carry a raw token.
