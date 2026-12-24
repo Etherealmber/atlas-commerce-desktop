@@ -82,7 +82,17 @@ strips `token` / `access_token` / `refresh_token` fields from JSON responses,
 and refuses direct proxy access to the token-issuing login, OTP, link, role
 refresh, WebAuthn verification and demo-start endpoints. The proxy is limited
 to `/api/` paths, an allowlist of request/response headers, 16 KiB paths,
-32 MiB request bodies and 64 MiB response bodies.
+32 MiB request bodies and 64 MiB response bodies. Streaming responses
+(`text/event-stream`) are refused explicitly with
+`501 desktop_streaming_unsupported` rather than buffered forever. The JSON
+`apiRequest` wrapper rejects binary responses with
+`415 desktop_binary_unsupported` (the direct `/api/*` route preserves raw binary
+bytes exactly). Upstream error statuses pass through unchanged; oversized
+requests are rejected with `413` before reaching upstream and oversized
+responses become `502 desktop_proxy_unavailable`. The real-frontend smoke
+now checks error-status forwarding, raw binary bytes via direct fetch, the
+binary/streaming guards via `apiRequest`, and a 33 MiB request rejected on
+both routes without reaching the mock server.
 
 The `--smoke-auth` integration test now drives the real rendered Login form:
 it fills the username/password fields, waits for the OTP form, fills the code,
@@ -94,8 +104,8 @@ logout, with no sentinel marker crossing upstream. The smoke also monitors
 `Storage.setItem` for `stock_auth_token` (zero writes), scans browser storage
 for password/OTP/sentinel, checks Rust smoke stdout/stderr for raw token,
 password and OTP, and checks the in-memory vault saw exactly one save and one
-remove. It runs locally and on the Windows CI runner; macOS CI attempts the
-same real-window probe. This verifies the mock-server path only: no production
+remove. It runs locally and passed on both the Windows and macOS CI runners.
+This verifies the mock-server path only: no production
 backend login, real production OTP delivery, signed release installer, or
 per-engine CSP attack suite is claimed.
 
@@ -106,7 +116,8 @@ Linux compile-time gate. `private_sqlite_file` Windows ACL enforcement is still
 the documented fail-closed typed `Unsupported` path (needs Win32 reparse-point,
 token-SID, `SetEntriesInAclW` and protected-DACL handling reviewed on a Windows
 runner); deep-link and start-hidden launches still use the explicit logged egui
-fallback. The verified bundle is committed at `crates/webview-host/web-dist`
+fallback, with dedicated `startup_handoff_tests` covering the reason precedence
+and log lines. The verified bundle is committed at `crates/webview-host/web-dist`
 and the Windows Inno/MSI installers and macOS app bundle copy it beside the
 executable; packaging uploads the host binary separately and keeps Linux on the
 egui path.

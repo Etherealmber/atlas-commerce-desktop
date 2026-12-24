@@ -58,6 +58,50 @@ struct Cli {
     egui: bool,
 }
 
+/// Conditions where the Windows/macOS Wry default intentionally defers to the
+/// existing egui shell instead of dropping a deep link or tray launch.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupHandoffFallback {
+    DeepLink,
+    StartHidden,
+    MissingHttpsServer,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl StartupHandoffFallback {
+    fn message(self) -> &'static str {
+        match self {
+            Self::DeepLink => "deep-link handoff is not wired into the WebView shell yet",
+            Self::StartHidden => "hidden tray launch is not wired into the WebView shell yet",
+            Self::MissingHttpsServer => {
+                "no configured HTTPS server is available for the WebView bridge"
+            }
+        }
+    }
+
+    fn log_line(self) -> String {
+        format!("using egui fallback for this launch: {}", self.message())
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn startup_handoff_fallback(
+    has_deep_link: bool,
+    start_hidden: bool,
+    has_https_server: bool,
+) -> Option<StartupHandoffFallback> {
+    if has_deep_link {
+        Some(StartupHandoffFallback::DeepLink)
+    } else if start_hidden {
+        Some(StartupHandoffFallback::StartHidden)
+    } else if !has_https_server {
+        Some(StartupHandoffFallback::MissingHttpsServer)
+    } else {
+        None
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // The installer uses the packaged binary before installation. This path
     // exits before logging, user data, vault or the single-instance slot.
@@ -208,17 +252,17 @@ fn main() -> eframe::Result<()> {
     // than pretending that a WebView was mounted.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if !cli.egui {
-        let mut fallback_reason: Option<String> = None;
-        if cli.link.is_some() {
-            fallback_reason =
-                Some("deep-link handoff is not wired into the WebView shell yet".into());
-        } else if cli.start_hidden {
-            fallback_reason =
-                Some("hidden tray launch is not wired into the WebView shell yet".into());
-        } else if let Some(server) = servers
+        let https_server = servers
             .selected_url()
             .filter(|url| url.starts_with("https://"))
+            .map(str::to_owned);
+        if let Some(fallback) =
+            startup_handoff_fallback(cli.link.is_some(), cli.start_hidden, https_server.is_some())
         {
+            let line = fallback.log_line();
+            log::warn!("{line}");
+            eprintln!("{line}");
+        } else if let Some(server) = https_server.as_deref() {
             match atlas_webview_host::bundled_web_dist_dir() {
                 Ok(dist) => {
                     log::info!("Startup: launching the default Wry WebView shell");
@@ -248,13 +292,6 @@ fn main() -> eframe::Result<()> {
                     );
                 }
             }
-        } else {
-            fallback_reason =
-                Some("no configured HTTPS server is available for the WebView bridge".into());
-        }
-        if let Some(reason) = fallback_reason {
-            log::warn!("using egui fallback for this launch: {reason}");
-            eprintln!("using egui fallback for this launch: {reason}");
         }
     } else {
         log::info!("--egui requested; using the egui/fastframe shell");
@@ -411,5 +448,54 @@ fn native_options(custom_titlebar: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport,
         ..Default::default()
+    }
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
+mod startup_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn deep_link_and_start_hidden_keep_the_explicit_logged_egui_fallback() {
+        let deep_link = startup_handoff_fallback(true, false, true).unwrap();
+        assert_eq!(deep_link, StartupHandoffFallback::DeepLink);
+        assert!(
+            deep_link
+                .log_line()
+                .contains("deep-link handoff is not wired")
+        );
+        assert!(
+            deep_link
+                .log_line()
+                .starts_with("using egui fallback for this launch:")
+        );
+
+        let start_hidden = startup_handoff_fallback(false, true, true).unwrap();
+        assert_eq!(start_hidden, StartupHandoffFallback::StartHidden);
+        assert!(
+            start_hidden
+                .log_line()
+                .contains("hidden tray launch is not wired")
+        );
+        assert!(
+            start_hidden
+                .log_line()
+                .starts_with("using egui fallback for this launch:")
+        );
+
+        let missing_server = startup_handoff_fallback(false, false, false).unwrap();
+        assert_eq!(missing_server, StartupHandoffFallback::MissingHttpsServer);
+        assert!(
+            missing_server
+                .log_line()
+                .contains("no configured HTTPS server")
+        );
+
+        // A link still wins over the hidden flag, matching the launch order.
+        assert_eq!(
+            startup_handoff_fallback(true, true, true),
+            Some(StartupHandoffFallback::DeepLink)
+        );
+        assert_eq!(startup_handoff_fallback(false, false, true), None);
     }
 }

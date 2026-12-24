@@ -58,12 +58,17 @@ fn read_request(socket: &mut TcpStream) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn send_response(socket: &mut TcpStream, status: &str, body: &str) {
-    let reply = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+fn send_bytes(socket: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    let headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = socket.write_all(reply.as_bytes());
+    let _ = socket.write_all(headers.as_bytes());
+    let _ = socket.write_all(body);
+}
+
+fn send_response(socket: &mut TcpStream, status: &str, body: &str) {
+    send_bytes(socket, status, "application/json", body.as_bytes());
 }
 
 fn handle_connection(mut socket: TcpStream, state: Arc<MockState>) {
@@ -185,6 +190,36 @@ fn handle_connection(mut socket: TcpStream, state: Arc<MockState>) {
                 return;
             }
             send_response(&mut socket, "200 OK", r#"{"success":true,"data":null}"#);
+        }
+        "/api/proxy/error" => {
+            send_response(
+                &mut socket,
+                "422 Unprocessable Entity",
+                r#"{"success":false,"code":"VALIDATION_TEST","token":"must-not-leak"}"#,
+            );
+        }
+        "/api/proxy/binary" => {
+            send_bytes(
+                &mut socket,
+                "200 OK",
+                "application/octet-stream",
+                &[0, 1, 2, 127, 128, 255, 10, 13],
+            );
+        }
+        "/api/proxy/stream" => {
+            send_bytes(
+                &mut socket,
+                "200 OK",
+                "text/event-stream; charset=utf-8",
+                b"data: still-open\n\n",
+            );
+        }
+        "/api/proxy/oversized" => {
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                atlas_api::proxy::MAX_PROXY_RESPONSE_BYTES + 1
+            );
+            let _ = socket.write_all(headers.as_bytes());
         }
         _ => {
             send_response(&mut socket, "200 OK", r#"{"success":true,"data":[]}"#);
@@ -336,5 +371,14 @@ fn real_frontend_login_otp_api_logout_uses_bridge_and_proxy() {
             .filter(|entry| entry.path == "/api/auth/logout")
             .all(|entry| entry.real_token),
         "logout proxy call must inject the real vault token"
+    );
+    assert!(
+        count("GET", "/api/proxy/error") >= 2,
+        "error status must be forwarded through both apiRequest and direct /api/*"
+    );
+    assert!(
+        seen.iter()
+            .all(|entry| entry.path != "/api/proxy/should-not-reach"),
+        "oversized requests must be rejected before reaching the upstream server"
     );
 }

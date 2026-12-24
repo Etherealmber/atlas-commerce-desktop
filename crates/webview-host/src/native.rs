@@ -115,7 +115,7 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
   };
   window.addEventListener("error", (event) => fail("window-error", event.message));
   window.addEventListener("unhandledrejection", (event) => fail("rejection", event.reason?.message || event.reason));
-  setTimeout(() => fail("timeout", "real-frontend auth probe did not finish"), 50000);
+  setTimeout(() => fail("timeout", "real-frontend auth probe did not finish"), 65000);
   const config = window.__atlasSmokeAuth;
   const phase = (() => { try { return sessionStorage.getItem("atlas-smoke-phase") || "login"; } catch { return "login"; } })();
   const tokenWrites = [];
@@ -202,6 +202,34 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     }
     if (Object.prototype.hasOwnProperty.call(authenticated, "token")) throw new Error("token_exposed_to_frontend");
     assertNoTokenStorage();
+    const errorViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/error", method: "GET" });
+    if (errorViaApi?.status !== 422 || errorViaApi?.body?.code !== "VALIDATION_TEST") throw new Error("api_error_status_not_forwarded");
+    if (JSON.stringify(errorViaApi).includes("must-not-leak")) throw new Error("api_error_token_not_redacted");
+    const errorViaFetch = await fetch("/api/proxy/error");
+    const errorFetchBody = await errorViaFetch.json();
+    if (errorViaFetch.status !== 422 || errorFetchBody?.code !== "VALIDATION_TEST") throw new Error("direct_error_status_not_forwarded");
+    if (JSON.stringify(errorFetchBody).includes("must-not-leak")) throw new Error("direct_error_token_not_redacted");
+    const binaryViaFetch = await fetch("/api/proxy/binary");
+    const binaryBytes = Array.from(new Uint8Array(await binaryViaFetch.arrayBuffer()));
+    if (binaryViaFetch.status !== 200 || binaryViaFetch.headers.get("content-type") !== "application/octet-stream" || JSON.stringify(binaryBytes) !== JSON.stringify([0, 1, 2, 127, 128, 255, 10, 13])) throw new Error("direct_binary_not_preserved");
+    const binaryViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/binary", method: "GET" });
+    if (binaryViaApi?.status !== 415 || binaryViaApi?.body?.code !== "desktop_binary_unsupported") throw new Error("api_binary_guard_missing");
+    const streamViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/stream", method: "GET" });
+    if (streamViaApi?.status !== 501 || streamViaApi?.body?.code !== "desktop_streaming_unsupported" || JSON.stringify(streamViaApi).includes("still-open")) throw new Error("api_stream_guard_missing");
+    const streamViaFetch = await fetch("/api/proxy/stream");
+    const streamFetchBody = await streamViaFetch.json();
+    if (streamViaFetch.status !== 501 || streamFetchBody?.code !== "desktop_streaming_unsupported") throw new Error("direct_stream_guard_missing");
+    const oversizedApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/oversized", method: "GET" });
+    if (oversizedApi?.status !== 502 || oversizedApi?.body?.code !== "desktop_proxy_unavailable") throw new Error("api_oversized_response_not_rejected");
+    const oversizedFetch = await fetch("/api/proxy/oversized");
+    const oversizedFetchBody = await oversizedFetch.json();
+    if (oversizedFetch.status !== 502 || oversizedFetchBody?.code !== "desktop_proxy_unavailable") throw new Error("direct_oversized_response_not_rejected");
+    const hugeRequest = "x".repeat(33 * 1024 * 1024);
+    let oversizedApiRejected = false;
+    try { await window.atlasDesktop.apiRequest({ path: "/api/proxy/should-not-reach", method: "POST", headers: { "content-type": "text/plain" }, body: hugeRequest }); } catch { oversizedApiRejected = true; }
+    if (!oversizedApiRejected) throw new Error("api_oversized_request_not_rejected");
+    const oversizedDirect = await fetch("/api/proxy/should-not-reach", { method: "POST", headers: { "content-type": "text/plain" }, body: hugeRequest });
+    if (oversizedDirect.status !== 413) throw new Error("direct_oversized_request_status_" + oversizedDirect.status);
     sessionStorage.setItem("atlas-smoke-phase", "logout-expected");
     const userButton = await waitFor(() => document.querySelector(".ac-topbar-user-btn"), 10000, "user_menu_button");
     userButton.click();
@@ -359,14 +387,53 @@ fn api_proxy_http_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u
 }
 
 fn api_proxy_json_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u8]>> {
-    let is_json = reply
-        .headers
-        .get("content-type")
-        .is_some_and(|value| is_json_media_type(value));
-    let body = if is_json {
-        serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap_or(serde_json::Value::Null)
+    let content_type = reply.headers.get("content-type").map(String::as_str);
+    let media_type = content_type
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_json = content_type.is_some_and(is_json_media_type);
+    let is_text = content_type.is_none()
+        || media_type.starts_with("text/")
+        || media_type.ends_with("+xml")
+        || matches!(
+            media_type.as_str(),
+            "application/xml" | "application/javascript" | "application/x-www-form-urlencoded"
+        );
+    let Some(body) = (if is_json {
+        Some(
+            serde_json::from_slice::<serde_json::Value>(&reply.body)
+                .unwrap_or(serde_json::Value::Null),
+        )
+    } else if is_text {
+        std::str::from_utf8(&reply.body)
+            .ok()
+            .map(|text| serde_json::Value::String(text.to_owned()))
     } else {
-        serde_json::Value::String(String::from_utf8_lossy(&reply.body).into_owned())
+        None
+    }) else {
+        // `DesktopApiResponse.body` is a JSON value. Do not silently turn
+        // arbitrary binary bytes into lossy UTF-8: the direct `/api/*` route
+        // forwards raw bytes exactly, while the JSON wrapper rejects them.
+        let error = serde_json::json!({
+            "status": 415_u16,
+            "headers": { "content-type": "application/json; charset=utf-8" },
+            "body": {
+                "success": false,
+                "code": "desktop_binary_unsupported",
+                "error": "Utilisez le fetch direct pour les réponses binaires."
+            }
+        });
+        return match serde_json::to_vec(&error) {
+            Ok(bytes) => response_json(bytes),
+            Err(_) => json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                br#"{"error":"response_unavailable"}"#,
+            ),
+        };
     };
     let envelope = serde_json::json!({
         "status": reply.status,
@@ -690,5 +757,61 @@ mod tests {
             None,
         );
         assert!(asset.headers().get("Content-Security-Policy").is_none());
+    }
+
+    #[test]
+    fn api_proxy_helpers_forward_errors_and_guard_binary_json_wrapper() {
+        use std::collections::BTreeMap;
+
+        let headers = BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]);
+        let wrapped = api_proxy_json_response(ApiProxyReply {
+            status: 409,
+            headers: headers.clone(),
+            body: br#"{"success":false,"code":"STALE_REVISION"}"#.to_vec(),
+        });
+        assert_eq!(wrapped.status(), StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_slice(wrapped.body()).unwrap();
+        assert_eq!(value["status"], 409);
+        assert_eq!(value["body"]["code"], "STALE_REVISION");
+
+        let binary_bytes = vec![0_u8, 1, 2, 0x80, 0xff, 0];
+        let direct = api_proxy_http_response(ApiProxyReply {
+            status: 418,
+            headers: BTreeMap::from([(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )]),
+            body: binary_bytes.clone(),
+        });
+        assert_eq!(direct.status(), StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            direct.headers().get("content-type").unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(direct.body().as_ref(), binary_bytes.as_slice());
+
+        let guarded = api_proxy_json_response(ApiProxyReply {
+            status: 200,
+            headers: BTreeMap::from([(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )]),
+            body: binary_bytes,
+        });
+        let value: serde_json::Value = serde_json::from_slice(guarded.body()).unwrap();
+        assert_eq!(value["status"], 415);
+        assert_eq!(value["body"]["code"], "desktop_binary_unsupported");
+        assert_eq!(
+            value["headers"]["content-type"],
+            "application/json; charset=utf-8"
+        );
+
+        let text = api_proxy_json_response(ApiProxyReply {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+            body: b"plain text".to_vec(),
+        });
+        let value: serde_json::Value = serde_json::from_slice(text.body()).unwrap();
+        assert_eq!(value["body"], "plain text");
     }
 }
