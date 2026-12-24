@@ -687,17 +687,51 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     await waitFor(() => location.pathname + location.search === routeBeforeTabs, 4000, "desktop_tab_restore_route");
     const rootEl = document.documentElement;
     const previousTheme = rootEl.getAttribute("data-theme");
-    for (const expected of [
-      { name: "light", paper: "rgb(255, 255, 255)", ink: "rgb(15, 23, 42)", line: "rgb(232, 234, 239)" },
-      { name: "dark", paper: "rgb(24, 24, 27)", ink: "rgb(228, 228, 231)", line: "rgb(48, 48, 54)" },
-    ]) {
-      rootEl.setAttribute("data-theme", expected.name);
+    const overflowMenuEl = document.querySelector("#atlas-desktop-overflow-menu");
+    const chromeTransition = desktopTabs.style.getPropertyValue("transition");
+    const chromeTransitionPriority = desktopTabs.style.getPropertyPriority("transition");
+    const menuTransition = overflowMenuEl.style.getPropertyValue("transition");
+    const menuTransitionPriority = overflowMenuEl.style.getPropertyPriority("transition");
+    desktopTabs.style.setProperty("transition", "none", "important");
+    overflowMenuEl.style.setProperty("transition", "none", "important");
+    const rgbParts = (color) => {
+      const parts = String(color).match(/[\d.]+/g);
+      if (!parts || parts.length < 3) throw new Error("desktop_color_unparsable|" + color);
+      return parts.slice(0, 3).map(Number);
+    };
+    const luminance = (color) => {
+      const channels = rgbParts(color).map((value) => {
+        const channel = value / 255;
+        return channel <= 0.04045 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+    };
+    const contrast = (first, second) => {
+      const a = luminance(first), b = luminance(second);
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    };
+    for (const theme of ["light", "dark"]) {
+      rootEl.setAttribute("data-theme", theme);
+      await sleep(40);
+      const probe = document.createElement("span");
+      probe.setAttribute("aria-hidden", "true");
+      probe.style.cssText = "position:fixed;left:-9999px;top:0;visibility:hidden;transition:none!important;background-color:var(--ac-paper);color:var(--ac-ink);border:1px solid var(--ac-line);";
+      document.body.appendChild(probe);
+      const probeStyle = getComputedStyle(probe);
+      const expected = { paper: probeStyle.backgroundColor, ink: probeStyle.color, line: probeStyle.borderTopColor };
+      probe.remove();
       const barStyle = getComputedStyle(desktopTabs);
-      const menuStyle = getComputedStyle(document.querySelector("#atlas-desktop-overflow-menu"));
-      if (barStyle.backgroundColor !== expected.paper || barStyle.color !== expected.ink || barStyle.borderBottomColor !== expected.line) throw new Error("desktop_chrome_tokens_" + expected.name);
-      if (menuStyle.backgroundColor !== expected.paper || menuStyle.color !== expected.ink || menuStyle.borderTopColor !== expected.line) throw new Error("desktop_menu_tokens_" + expected.name);
-      if ((barStyle.backdropFilter && barStyle.backdropFilter !== "none") || (menuStyle.backdropFilter && menuStyle.backdropFilter !== "none")) throw new Error("desktop_chrome_glass_" + expected.name);
+      const menuStyle = getComputedStyle(overflowMenuEl);
+      const detail = "|" + expected.paper + "|" + expected.ink + "|" + expected.line + "|" + barStyle.backgroundColor + "|" + barStyle.color + "|" + barStyle.borderBottomColor + "|" + menuStyle.backgroundColor + "|" + menuStyle.color + "|" + menuStyle.borderTopColor;
+      if (barStyle.backgroundColor !== expected.paper || barStyle.color !== expected.ink || barStyle.borderBottomColor !== expected.line) throw new Error("desktop_chrome_tokens_" + theme + detail);
+      if (menuStyle.backgroundColor !== expected.paper || menuStyle.color !== expected.ink || menuStyle.borderTopColor !== expected.line) throw new Error("desktop_menu_tokens_" + theme + detail);
+      if ((barStyle.backdropFilter && barStyle.backdropFilter !== "none") || (menuStyle.backdropFilter && menuStyle.backdropFilter !== "none")) throw new Error("desktop_chrome_glass_" + theme);
+      if (contrast(expected.ink, expected.paper) < 4.5) throw new Error("desktop_chrome_contrast_" + theme);
+      if (theme === "light" && luminance(expected.paper) < 0.8) throw new Error("desktop_chrome_not_light");
+      if (theme === "dark" && luminance(expected.paper) > 0.1) throw new Error("desktop_chrome_not_dark");
     }
+    desktopTabs.style.setProperty("transition", chromeTransition, chromeTransitionPriority);
+    overflowMenuEl.style.setProperty("transition", menuTransition, menuTransitionPriority);
     if (previousTheme === null) rootEl.removeAttribute("data-theme"); else rootEl.setAttribute("data-theme", previousTheme);
     const overflowButton = desktopTabs.querySelector('button[aria-label="Actions rapides"]');
     const profileButton = desktopTabs.querySelector('button[aria-label="Compte et session"]');
