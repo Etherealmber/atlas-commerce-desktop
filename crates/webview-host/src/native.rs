@@ -158,12 +158,8 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Desktop-owned browser chrome layered over the bundled React document.
-/// It adds a tab strip, profile/quick-action controls and a local updater /
-/// autostart card inside the web Settings screen. All privileged operations
-/// go through the closed host command endpoint; nothing here reads or writes
-/// a session credential.
-/// Non-secret route/theme/profile reporter. Visual chrome is native Rust.
+/// Non-secret route/theme/profile reporter for the native Rust chrome. It never
+/// creates DOM and never reads or writes a session credential.
 const SHELL_STATE_SCRIPT: &str = include_str!("shell_state.js");
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
@@ -311,6 +307,17 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     const autoDownloadOff = await window.atlasDesktop.setAutoDownload(false);
     if (autoDownloadOff?.autoDownload) throw new Error("desktop_auto_download_off_failed");
     if (!window.atlasDesktop.getDesktopSettings || !window.atlasDesktop.checkForUpdate || !window.atlasDesktop.installUpdate) throw new Error("desktop_update_actions_missing");
+    const routeBeforeAppSettings = location.pathname + location.search;
+    window.history.pushState(null, "", "/settings?tab=app");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    const appSettings = await waitFor(() => document.querySelector('[data-atlas-desktop-settings="true"]'), 12000, "desktop_app_settings_visible");
+    if (!appSettings.offsetParent) throw new Error("desktop_app_settings_hidden");
+    if (!appSettings.textContent?.includes("Paramètres de l’application") || !appSettings.textContent?.includes("Télécharger automatiquement")) throw new Error("desktop_app_settings_content_missing");
+    if (appSettings.querySelectorAll('input[type="checkbox"]').length < 3) throw new Error("desktop_app_settings_controls_missing");
+    if (!document.querySelector('[data-atlas-settings-panel="app"]')) throw new Error("desktop_app_settings_panel_not_active");
+    window.history.pushState(null, "", routeBeforeAppSettings);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await waitFor(() => location.pathname + location.search === routeBeforeAppSettings, 10000, "desktop_leave_app_settings");
     const errorViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/error", method: "GET" });
     if (errorViaApi?.status !== 422 || errorViaApi?.body?.code !== "VALIDATION_TEST") throw new Error("api_error_status_not_forwarded");
     if (JSON.stringify(errorViaApi).includes("must-not-leak")) throw new Error("api_error_token_not_redacted");
@@ -643,12 +650,7 @@ fn should_route_to_dashboard(status: &ShellStatus) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn handle_native_menu(
-    result: ShellMenuResult,
-    webview: &wry::WebView,
-    shell: &NativeShell,
-    settings: &DesktopSettings,
-) {
+fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &NativeShell) {
     match result {
         ShellMenuResult::NewTab => {
             let path = shell.new_tab();
@@ -657,32 +659,12 @@ fn handle_native_menu(
         ShellMenuResult::ResetTabs => shell.reset_tabs(),
         ShellMenuResult::Navigate(path) => navigate_webview(webview, &path),
         ShellMenuResult::Reload => reload_webview(webview),
-        ShellMenuResult::CheckForUpdate => {
-            let _ = settings.execute(DesktopSettingsCommand::CheckForUpdate);
-        }
-        ShellMenuResult::InstallUpdate => {
-            let _ = settings.execute(DesktopSettingsCommand::InstallUpdate);
-        }
-        ShellMenuResult::SetAutoDownload(enabled) => {
-            let _ = settings.execute(DesktopSettingsCommand::SetAutoDownload { enabled });
-        }
-        ShellMenuResult::SetAutoSilent(enabled) => {
-            let _ = settings.execute(DesktopSettingsCommand::SetAutoSilent { enabled });
-        }
-        ShellMenuResult::SetAutostart(enabled) => {
-            let _ = settings.execute(DesktopSettingsCommand::SetAutostart { enabled });
-        }
         ShellMenuResult::Logout => logout_webview(webview),
     }
 }
 
 #[cfg(target_os = "windows")]
-fn handle_native_action(
-    action: ShellAction,
-    webview: &wry::WebView,
-    shell: &NativeShell,
-    settings: &DesktopSettings,
-) {
+fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &NativeShell) {
     match action {
         ShellAction::NewTab => {
             let path = shell.new_tab();
@@ -702,13 +684,12 @@ fn handle_native_action(
         ShellAction::Reload => reload_webview(webview),
         ShellAction::OpenOverflow => {
             if let Some(result) = shell.open_overflow_menu() {
-                handle_native_menu(result, webview, shell, settings);
+                handle_native_menu(result, webview, shell);
             }
         }
         ShellAction::OpenProfile => {
-            let snapshot = settings.view();
-            if let Some(result) = shell.open_profile_menu(&snapshot) {
-                handle_native_menu(result, webview, shell, settings);
+            if let Some(result) = shell.open_profile_menu() {
+                handle_native_menu(result, webview, shell);
             }
         }
     }
@@ -1129,7 +1110,7 @@ pub fn run_with_bridge(
                     }
                 }
                 ShellEvent::Action(action) => {
-                    handle_native_action(action, &webview, &native_shell, &desktop_settings);
+                    handle_native_action(action, &webview, &native_shell);
                     sync_webview_layout(&webview, &native_shell, &window);
                 }
             }
@@ -1179,7 +1160,9 @@ mod tests {
         let native = include_str!("native_shell.rs");
         assert!(native.contains("CreateWindowExW"));
         assert!(native.contains("DrawTextW"));
-        assert!(native.contains("TrackPopupMenu"));
+        assert!(native.contains("AtlasNativeShellMenu"));
+        assert!(native.contains("unsafe extern \"system\" fn menu_window_proc"));
+        assert!(!native.contains("TrackPopupMenu"));
         assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-state"));
         assert!(!SHELL_STATE_SCRIPT.contains("createElement"));
         assert!(!SHELL_STATE_SCRIPT.contains("appendChild"));

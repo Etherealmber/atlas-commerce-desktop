@@ -13,28 +13,31 @@ use tao::event_loop::EventLoopProxy;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen,
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FillRect,
-    GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn,
+    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FF_DONTCARE, FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
-    IDC_ARROW, IsWindow, LoadCursorW, MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_CHECKED, MF_DISABLED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, RegisterClassExW, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+    CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DLGC_WANTALLKEYS,
+    DLGC_WANTARROWS, DLGC_WANTTAB, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow,
+    LoadCursorW, MSG, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS,
+    WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
-
-use crate::desktop_settings::DesktopSettingsView;
 
 pub const TOOLBAR_HEIGHT_LOGICAL: f64 = 40.0;
 pub const TOOLBAR_CLASS: &str = "AtlasNativeShellTabs";
@@ -47,12 +50,9 @@ const ID_RESET_TABS: u32 = 101;
 const ID_HOME: u32 = 102;
 const ID_SETTINGS: u32 = 103;
 const ID_RELOAD: u32 = 104;
-const ID_CHECK_UPDATE: u32 = 110;
-const ID_INSTALL_UPDATE: u32 = 111;
-const ID_AUTO_DOWNLOAD: u32 = 112;
-const ID_AUTO_SILENT: u32 = 113;
-const ID_AUTOSTART: u32 = 114;
 const ID_LOGOUT: u32 = 115;
+const SETTINGS_ROUTE: &str = "/settings?tab=app";
+const MENU_WIDTH_LOGICAL: f64 = 276.0;
 
 const HIT_TAB_BASE: u32 = 1;
 const HIT_CLOSE_BASE: u32 = 1000;
@@ -262,8 +262,12 @@ fn is_chrome_hidden_route(path: &str) -> bool {
 }
 
 fn route_title(path: &str) -> String {
+    let raw_path = path;
     let path = path.split('?').next().unwrap_or("/");
     let path = path.trim_end_matches('/');
+    if path == "/settings" && raw_path.contains("tab=app") {
+        return "Paramètres de l’application".to_owned();
+    }
     let title = match path {
         "" | "/" | "/dashboard" => "Tableau de bord",
         "/settings" => "Réglages",
@@ -318,11 +322,6 @@ pub enum ShellMenuResult {
     ResetTabs,
     Navigate(String),
     Reload,
-    CheckForUpdate,
-    InstallUpdate,
-    SetAutoDownload(bool),
-    SetAutoSilent(bool),
-    SetAutostart(bool),
     Logout,
 }
 
@@ -339,6 +338,8 @@ struct UiLayout {
     height: i32,
     hits: Vec<HitRegion>,
     hovered: Option<u32>,
+    focused: Option<u32>,
+    has_focus: bool,
 }
 
 struct ToolbarContext {
@@ -380,6 +381,8 @@ impl NativeShell {
                 height: height_px.max(1),
                 hits: Vec::new(),
                 hovered: None,
+                focused: None,
+                has_focus: false,
             }),
             events,
             wake,
@@ -504,105 +507,28 @@ impl NativeShell {
     }
 
     pub fn open_overflow_menu(&self) -> Option<ShellMenuResult> {
-        unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            append_menu(menu, "Nouvel onglet", ID_NEW_TAB, MF_STRING)?;
-            append_menu(menu, "Réinitialiser les onglets", ID_RESET_TABS, MF_STRING)?;
-            append_separator(menu)?;
-            append_menu(menu, "Accueil (tableau de bord)", ID_HOME, MF_STRING)?;
-            append_menu(menu, "Réglages", ID_SETTINGS, MF_STRING)?;
-            append_separator(menu)?;
-            append_menu(menu, "Recharger la fenêtre", ID_RELOAD, MF_STRING)?;
-            let command = show_menu(self.hwnd, menu, ShellAction::OpenOverflow);
-            let _ = DestroyMenu(menu);
-            match command {
-                ID_NEW_TAB => Some(ShellMenuResult::NewTab),
-                ID_RESET_TABS => Some(ShellMenuResult::ResetTabs),
-                ID_HOME => Some(ShellMenuResult::Navigate("/dashboard".to_owned())),
-                ID_SETTINGS => Some(ShellMenuResult::Navigate("/settings".to_owned())),
-                ID_RELOAD => Some(ShellMenuResult::Reload),
-                _ => None,
-            }
-        }
+        let command = unsafe {
+            show_custom_menu(
+                self.hwnd,
+                &self.context,
+                ShellAction::OpenOverflow,
+                overflow_menu_entries(),
+            )
+        }?;
+        menu_result(command)
     }
 
-    pub fn open_profile_menu(&self, settings: &DesktopSettingsView) -> Option<ShellMenuResult> {
+    pub fn open_profile_menu(&self) -> Option<ShellMenuResult> {
         let status = lock(&self.context.model).status.clone();
-        let name = if status.name.trim().is_empty() {
-            "Compte Atlas".to_owned()
-        } else {
-            status.name.clone()
-        };
-        unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            let header_wide = wide(&format!(
-                "{}{}",
-                name,
-                if status.role.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", status.role)
-                }
-            ));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING | MF_DISABLED | MF_GRAYED,
-                0,
-                PCWSTR(header_wide.as_ptr()),
-            );
-            append_separator(menu)?;
-            append_menu(menu, "Ouvrir les réglages", ID_SETTINGS, MF_STRING)?;
-            append_separator(menu)?;
-            append_menu(
-                menu,
-                "Vérifier les mises à jour",
-                ID_CHECK_UPDATE,
-                MF_STRING,
-            )?;
-            let install_flags = if settings.can_install {
-                MF_STRING
-            } else {
-                MF_STRING | MF_DISABLED | MF_GRAYED
-            };
-            append_menu(
-                menu,
-                "Installer la mise à jour (silencieux)",
-                ID_INSTALL_UPDATE,
-                install_flags,
-            )?;
-            append_menu(
-                menu,
-                "Télécharger les mises à jour automatiquement",
-                ID_AUTO_DOWNLOAD,
-                checked(settings.auto_download),
-            )?;
-            append_menu(
-                menu,
-                "Installer automatiquement en silence",
-                ID_AUTO_SILENT,
-                checked(settings.auto_silent),
-            )?;
-            append_menu(
-                menu,
-                "Démarrer à l’ouverture de session",
-                ID_AUTOSTART,
-                checked(settings.autostart),
-            )?;
-            append_separator(menu)?;
-            append_menu(menu, "Fermer la session", ID_LOGOUT, MF_STRING)?;
-            let command = show_menu(self.hwnd, menu, ShellAction::OpenProfile);
-            let _ = DestroyMenu(menu);
-            match command {
-                ID_SETTINGS => Some(ShellMenuResult::Navigate("/settings".to_owned())),
-                ID_CHECK_UPDATE => Some(ShellMenuResult::CheckForUpdate),
-                ID_INSTALL_UPDATE => Some(ShellMenuResult::InstallUpdate),
-                ID_AUTO_DOWNLOAD => Some(ShellMenuResult::SetAutoDownload(!settings.auto_download)),
-                ID_AUTO_SILENT => Some(ShellMenuResult::SetAutoSilent(!settings.auto_silent)),
-                ID_AUTOSTART => Some(ShellMenuResult::SetAutostart(!settings.autostart)),
-                ID_LOGOUT => Some(ShellMenuResult::Logout),
-                _ => None,
-            }
-        }
+        let command = unsafe {
+            show_custom_menu(
+                self.hwnd,
+                &self.context,
+                ShellAction::OpenProfile,
+                profile_menu_entries(&status),
+            )
+        }?;
+        menu_result(command)
     }
 }
 
@@ -616,63 +542,560 @@ impl Drop for NativeShell {
     }
 }
 
-fn checked(checked: bool) -> MENU_ITEM_FLAGS {
-    MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MenuEntry {
+    Header {
+        title: String,
+        subtitle: String,
+        initials: String,
+    },
+    Action {
+        id: u32,
+        label: String,
+        icon: Option<&'static str>,
+    },
+    Separator,
 }
 
-unsafe fn append_menu(
-    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-    text: &str,
-    id: u32,
-    flags: MENU_ITEM_FLAGS,
-) -> Option<()> {
-    let text = wide(text);
-    unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(text.as_ptr())) }.ok()
-}
-
-unsafe fn append_separator(menu: windows::Win32::UI::WindowsAndMessaging::HMENU) -> Option<()> {
-    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }.ok()
-}
-
-unsafe fn show_menu(
-    hwnd: HWND,
-    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-    open_action: ShellAction,
-) -> u32 {
-    let anchor = {
-        let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX) as *const ToolbarContext };
-        if raw.is_null() {
-            None
-        } else {
-            let ui = lock(unsafe { &(*raw).ui });
-            ui.hits
-                .iter()
-                .rev()
-                .find(|hit| hit.action == open_action)
-                .map(|hit| hit.rect)
-        }
-    };
-    let mut point = POINT { x: 0, y: 0 };
-    if let Some(rect) = anchor {
-        point.x = rect.left;
-        point.y = rect.bottom + 2;
+fn initials_for(name: &str) -> String {
+    let initials = name
+        .split_whitespace()
+        .take(2)
+        .filter_map(|part| part.chars().next())
+        .flat_map(char::to_uppercase)
+        .collect::<String>();
+    if initials.is_empty() {
+        "A".to_owned()
     } else {
-        let _ = unsafe { GetCursorPos(&mut point) };
+        initials
     }
-    let _ = unsafe { ClientToScreen(hwnd, &mut point) };
-    let _ = unsafe { SetForegroundWindow(hwnd) };
-    let result = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            None,
-            hwnd,
-            None,
-        )
+}
+
+fn settings_entry() -> MenuEntry {
+    MenuEntry::Action {
+        id: ID_SETTINGS,
+        label: "Paramètres de l’application".to_owned(),
+        icon: Some("\u{E713}"),
+    }
+}
+
+fn overflow_menu_entries() -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::Action {
+            id: ID_NEW_TAB,
+            label: "Nouvel onglet".to_owned(),
+            icon: Some("\u{E710}"),
+        },
+        MenuEntry::Action {
+            id: ID_RESET_TABS,
+            label: "Réinitialiser les onglets".to_owned(),
+            icon: Some("\u{E72C}"),
+        },
+        MenuEntry::Separator,
+        MenuEntry::Action {
+            id: ID_HOME,
+            label: "Accueil (tableau de bord)".to_owned(),
+            icon: Some("\u{E80F}"),
+        },
+        settings_entry(),
+        MenuEntry::Separator,
+        MenuEntry::Action {
+            id: ID_RELOAD,
+            label: "Recharger la fenêtre".to_owned(),
+            icon: Some("\u{E72C}"),
+        },
+    ]
+}
+
+fn profile_menu_entries(status: &ShellStatus) -> Vec<MenuEntry> {
+    let name = if status.name.trim().is_empty() {
+        "Compte Atlas".to_owned()
+    } else {
+        status.name.clone()
     };
-    result.0.max(0) as u32
+    let subtitle = if status.role.trim().is_empty() {
+        "Session Atlas".to_owned()
+    } else {
+        status.role.clone()
+    };
+    vec![
+        MenuEntry::Header {
+            initials: initials_for(&name),
+            title: name,
+            subtitle,
+        },
+        MenuEntry::Separator,
+        settings_entry(),
+        MenuEntry::Separator,
+        MenuEntry::Action {
+            id: ID_LOGOUT,
+            label: "Fermer la session".to_owned(),
+            icon: None,
+        },
+    ]
+}
+
+fn menu_result(command: u32) -> Option<ShellMenuResult> {
+    match command {
+        ID_NEW_TAB => Some(ShellMenuResult::NewTab),
+        ID_RESET_TABS => Some(ShellMenuResult::ResetTabs),
+        ID_HOME => Some(ShellMenuResult::Navigate("/dashboard".to_owned())),
+        ID_SETTINGS => Some(ShellMenuResult::Navigate(SETTINGS_ROUTE.to_owned())),
+        ID_RELOAD => Some(ShellMenuResult::Reload),
+        ID_LOGOUT => Some(ShellMenuResult::Logout),
+        _ => None,
+    }
+}
+
+struct MenuContext {
+    entries: Vec<MenuEntry>,
+    palette: Palette,
+    scale: f64,
+    width: i32,
+    height: i32,
+    item_rects: Vec<RECT>,
+    selected: Option<usize>,
+    hovered: Option<usize>,
+    keyboard_focus: bool,
+    result: Option<u32>,
+    closed: bool,
+}
+
+impl MenuContext {
+    fn new(entries: Vec<MenuEntry>, palette: Palette, scale: f64) -> Self {
+        let width = px(MENU_WIDTH_LOGICAL, scale);
+        let (item_rects, height) = layout_menu_items(&entries, width, scale);
+        let selected = entries
+            .iter()
+            .position(|entry| matches!(entry, MenuEntry::Action { .. }));
+        Self {
+            entries,
+            palette,
+            scale,
+            width,
+            height,
+            item_rects,
+            selected,
+            hovered: None,
+            keyboard_focus: false,
+            result: None,
+            closed: false,
+        }
+    }
+
+    fn action_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.item_rects
+            .iter()
+            .enumerate()
+            .find_map(|(index, rect)| {
+                (matches!(self.entries[index], MenuEntry::Action { .. })
+                    && x >= rect.left
+                    && x < rect.right
+                    && y >= rect.top
+                    && y < rect.bottom)
+                    .then_some(index)
+            })
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let count = self.entries.len() as i32;
+        if count == 0 {
+            return;
+        }
+        let mut index = self.selected.unwrap_or(0) as i32;
+        for _ in 0..count {
+            index = (index + delta).rem_euclid(count);
+            if matches!(self.entries[index as usize], MenuEntry::Action { .. }) {
+                self.selected = Some(index as usize);
+                self.keyboard_focus = true;
+                self.hovered = None;
+                return;
+            }
+        }
+    }
+
+    fn choose_selected(&mut self) {
+        if let Some(MenuEntry::Action { id, .. }) =
+            self.selected.and_then(|index| self.entries.get(index))
+        {
+            self.result = Some(*id);
+            self.closed = true;
+        }
+    }
+}
+
+fn layout_menu_items(entries: &[MenuEntry], width: i32, scale: f64) -> (Vec<RECT>, i32) {
+    let pad = px(6.0, scale);
+    let left = px(6.0, scale);
+    let right = (width - px(6.0, scale)).max(left + 1);
+    let mut y = pad;
+    let mut rects = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let height = match entry {
+            MenuEntry::Header { .. } => px(62.0, scale),
+            MenuEntry::Action { .. } => px(34.0, scale),
+            MenuEntry::Separator => px(9.0, scale),
+        };
+        rects.push(RECT {
+            left,
+            top: y,
+            right,
+            bottom: y + height,
+        });
+        y += height;
+    }
+    (rects, y + pad)
+}
+
+unsafe fn show_custom_menu(
+    owner: HWND,
+    owner_context: &ToolbarContext,
+    open_action: ShellAction,
+    entries: Vec<MenuEntry>,
+) -> Option<u32> {
+    unsafe {
+        let (palette, scale, anchor) = {
+            let palette = lock(&owner_context.model).theme.palette();
+            let ui = lock(&owner_context.ui);
+            (
+                palette,
+                ui.scale,
+                ui.hits
+                    .iter()
+                    .rev()
+                    .find(|hit| hit.action == open_action)
+                    .map(|hit| hit.rect),
+            )
+        };
+        let mut menu = Box::new(MenuContext::new(entries, palette, scale));
+        let menu_ptr = (&mut *menu) as *mut MenuContext;
+        let width = (*menu_ptr).width;
+        let height = (*menu_ptr).height;
+        let mut point = POINT { x: 0, y: 0 };
+        if let Some(rect) = anchor {
+            point.x = rect.right;
+            point.y = rect.bottom + px(4.0, scale);
+        } else {
+            let _ = GetCursorPos(&mut point);
+        }
+        let _ = ClientToScreen(owner, &mut point);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(width);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(height);
+        let x = (point.x - width).clamp(vx, (vx + vw - width).max(vx));
+        let mut y = point.y;
+        if y + height > vy + vh {
+            y = (point.y - height - px(48.0, scale)).max(vy);
+        }
+        y = y.clamp(vy, (vy + vh - height).max(vy));
+        let hinstance = HINSTANCE(GetModuleHandleW(None).ok()?.0);
+        register_menu_class(hinstance).ok()?;
+        let _ = SetForegroundWindow(owner);
+        let raw = menu_ptr.cast::<c_void>();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("AtlasNativeShellMenu"),
+            w!(""),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            Some(owner),
+            None,
+            Some(hinstance),
+            Some(raw),
+        )
+        .ok()?;
+        let radius = px(8.0, scale);
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+        let _ = SetWindowRgn(hwnd, Some(region), true);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetFocus(Some(hwnd));
+        let _ = SetCapture(hwnd);
+        let _ = UpdateWindow(hwnd);
+        let mut message = MSG::default();
+        while !(*menu_ptr).closed {
+            let got = GetMessageW(&mut message, None, 0, 0);
+            if got.0 <= 0 {
+                (*menu_ptr).closed = true;
+                break;
+            }
+            let _ = TranslateMessage(&message);
+            let _ = DispatchMessageW(&message);
+        }
+        let _ = ReleaseCapture();
+        let _ = DestroyWindow(hwnd);
+        let _ = SetFocus(Some(owner));
+        (*menu_ptr).result
+    }
+}
+
+fn register_menu_class(hinstance: HINSTANCE) -> Result<(), String> {
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    let result = REGISTERED.get_or_init(|| {
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            lpfnWndProc: Some(menu_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: Default::default(),
+            hCursor: cursor,
+            hbrBackground: HBRUSH::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: w!("AtlasNativeShellMenu"),
+            hIconSm: Default::default(),
+        };
+        let atom = unsafe { RegisterClassExW(&class) };
+        if atom == 0 {
+            Err("native menu window class registration failed".to_owned())
+        } else {
+            Ok(())
+        }
+    });
+    result.clone()
+}
+
+unsafe extern "system" fn menu_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX, create.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX) as *mut MenuContext;
+        if raw.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let context = &mut *raw;
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                paint_menu(hwnd, context);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = mouse_position(lparam);
+                let index = context.action_at(x, y);
+                if context.hovered != index || context.keyboard_focus {
+                    context.hovered = index;
+                    context.keyboard_focus = false;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = mouse_position(lparam);
+                if let Some(index) = context.action_at(x, y)
+                    && let MenuEntry::Action { id, .. } = &context.entries[index]
+                {
+                    context.result = Some(*id);
+                }
+                context.closed = true;
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let key = wparam.0 as u16;
+                if key == VK_ESCAPE.0 {
+                    context.closed = true;
+                } else if key == VK_DOWN.0 {
+                    context.move_selection(1);
+                } else if key == VK_UP.0 {
+                    context.move_selection(-1);
+                } else if key == VK_RETURN.0 || key == VK_SPACE.0 {
+                    context.choose_selected();
+                } else if key == VK_TAB.0 {
+                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    context.move_selection(if shift { -1 } else { 1 });
+                } else if key == VK_LEFT.0 {
+                    context.move_selection(-1);
+                } else if key == VK_RIGHT.0 {
+                    context.move_selection(1);
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_GETDLGCODE => LRESULT((DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTTAB) as isize),
+            WM_NCDESTROY => {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX, 0);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
+    unsafe {
+        let mut paint_struct = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut paint_struct);
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err() || client.right <= 0 || client.bottom <= 0 {
+            let _ = EndPaint(hwnd, &paint_struct);
+            return;
+        }
+        let width = client.right;
+        let height = client.bottom;
+        let memory = CreateCompatibleDC(Some(hdc));
+        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        let old_bitmap = SelectObject(memory, HGDIOBJ(bitmap.0));
+        let fonts = Fonts::new(context.scale);
+        let palette = context.palette;
+        let scale = context.scale;
+        fill(memory, 0, 0, width, height, palette.paper);
+        let border = RECT {
+            left: 0,
+            top: 0,
+            right: width - 1,
+            bottom: height - 1,
+        };
+        rounded_stroke(memory, &border, px(8.0, scale), palette.line);
+        for (index, entry) in context.entries.iter().enumerate() {
+            let rect = context.item_rects[index];
+            match entry {
+                MenuEntry::Header {
+                    title,
+                    subtitle,
+                    initials,
+                } => {
+                    let avatar = px(32.0, scale);
+                    let avatar_rect = RECT {
+                        left: rect.left + px(10.0, scale),
+                        top: rect.top + (rect.bottom - rect.top - avatar) / 2,
+                        right: rect.left + px(10.0, scale) + avatar,
+                        bottom: rect.top + (rect.bottom - rect.top - avatar) / 2 + avatar,
+                    };
+                    rounded_fill(memory, &avatar_rect, avatar / 2, palette.hover);
+                    rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
+                    text(
+                        memory,
+                        initials,
+                        &avatar_rect,
+                        fonts.small,
+                        palette.ink,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let content_left = avatar_rect.right + px(10.0, scale);
+                    let title_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(8.0, scale),
+                        right: rect.right - px(12.0, scale),
+                        bottom: rect.top + px(31.0, scale),
+                    };
+                    text(
+                        memory,
+                        title,
+                        &title_rect,
+                        fonts.semibold,
+                        palette.ink,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let sub_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(30.0, scale),
+                        right: rect.right - px(12.0, scale),
+                        bottom: rect.bottom - px(7.0, scale),
+                    };
+                    text(
+                        memory,
+                        subtitle,
+                        &sub_rect,
+                        fonts.caption,
+                        palette.muted,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+                MenuEntry::Action { label, icon, .. } => {
+                    let active = (context.keyboard_focus && context.selected == Some(index))
+                        || context.hovered == Some(index);
+                    let inset = RECT {
+                        left: rect.left + px(1.0, scale),
+                        top: rect.top + px(1.0, scale),
+                        right: rect.right - px(1.0, scale),
+                        bottom: rect.bottom - px(1.0, scale),
+                    };
+                    if active {
+                        rounded_fill(memory, &inset, px(6.0, scale), palette.hover);
+                    }
+                    if let Some(glyph) = icon {
+                        let icon_rect = RECT {
+                            left: rect.left + px(9.0, scale),
+                            top: rect.top,
+                            right: rect.left + px(33.0, scale),
+                            bottom: rect.bottom,
+                        };
+                        text(
+                            memory,
+                            glyph,
+                            &icon_rect,
+                            fonts.icons,
+                            if active { palette.ink } else { palette.muted },
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                    let label_rect = RECT {
+                        left: rect.left + px(39.0, scale),
+                        top: rect.top,
+                        right: rect.right - px(10.0, scale),
+                        bottom: rect.bottom,
+                    };
+                    text(
+                        memory,
+                        label,
+                        &label_rect,
+                        if active {
+                            fonts.semibold
+                        } else {
+                            fonts.regular
+                        },
+                        palette.ink,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    if context.keyboard_focus && context.selected == Some(index) {
+                        let ring = RECT {
+                            left: rect.left + px(2.0, scale),
+                            top: rect.top + px(2.0, scale),
+                            right: rect.right - px(2.0, scale),
+                            bottom: rect.bottom - px(2.0, scale),
+                        };
+                        rounded_stroke_width(
+                            memory,
+                            &ring,
+                            px(6.0, scale),
+                            palette.accent,
+                            px(1.5, scale).max(1),
+                        );
+                    }
+                }
+                MenuEntry::Separator => {
+                    let y = (rect.top + rect.bottom) / 2;
+                    fill(
+                        memory,
+                        rect.left + px(8.0, scale),
+                        y,
+                        rect.right - px(8.0, scale),
+                        y + px(1.0, scale).max(1),
+                        palette.line,
+                    );
+                }
+            }
+        }
+        fonts.delete();
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY);
+        let _ = SelectObject(memory, old_bitmap);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(memory);
+        let _ = EndPaint(hwnd, &paint_struct);
+    }
 }
 
 fn register_class(hinstance: HINSTANCE) -> Result<(), String> {
@@ -730,7 +1153,35 @@ unsafe extern "system" fn window_proc(
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_SETFOCUS => {
+                {
+                    let mut ui = lock(&context.ui);
+                    ui.has_focus = true;
+                    if ui.focused.is_none() || !ui.hits.iter().any(|hit| Some(hit.id) == ui.focused)
+                    {
+                        ui.focused = ui.hits.first().map(|hit| hit.id);
+                    }
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                lock(&context.ui).has_focus = false;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_GETDLGCODE => LRESULT((DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTTAB) as isize),
+            WM_LBUTTONDOWN => {
+                let (x, y) = mouse_position(lparam);
+                if let Some(id) = hit_test(context, x, y).map(|hit| hit.id) {
+                    let mut ui = lock(&context.ui);
+                    ui.focused = Some(id);
+                    ui.has_focus = true;
+                }
+                let _ = SetFocus(Some(hwnd));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = mouse_position(lparam);
                 let mut track = TRACKMOUSEEVENT {
@@ -761,6 +1212,50 @@ unsafe extern "system" fn window_proc(
                 };
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let key = wparam.0 as u16;
+                let direction = if key == VK_LEFT.0 || key == VK_UP.0 {
+                    -1
+                } else if key == VK_TAB.0 {
+                    if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+                        -1
+                    } else {
+                        1
+                    }
+                } else if key == VK_RIGHT.0 || key == VK_DOWN.0 {
+                    1
+                } else {
+                    0
+                };
+                let mut activate = None;
+                {
+                    let mut ui = lock(&context.ui);
+                    if !ui.hits.is_empty() {
+                        if direction != 0 {
+                            let ids: Vec<u32> = ui.hits.iter().map(|hit| hit.id).collect();
+                            let index = ui
+                                .focused
+                                .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+                                .map_or(0, |index| {
+                                    (index as i32 + direction).rem_euclid(ids.len() as i32) as usize
+                                });
+                            ui.focused = Some(ids[index]);
+                        } else if key == VK_RETURN.0 || key == VK_SPACE.0 {
+                            activate = ui
+                                .focused
+                                .and_then(|id| ui.hits.iter().find(|hit| hit.id == id))
+                                .map(|hit| hit.action.clone());
+                        }
+                        ui.has_focus = true;
+                    }
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                if let Some(action) = activate {
+                    let _ = context.events.send(ShellEvent::Action(action));
+                    let _ = context.wake.send_event(());
                 }
                 LRESULT(0)
             }
@@ -815,9 +1310,9 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
         let old_bitmap = SelectObject(memory, HGDIOBJ(bitmap.0));
         let (model, ui) = (lock(&context.model).clone(), {
             let ui = lock(&context.ui);
-            (ui.scale, ui.hovered)
+            (ui.scale, ui.hovered, ui.focused, ui.has_focus)
         });
-        let (scale, hovered) = ui;
+        let (scale, hovered, focused, has_focus) = ui;
         let palette = model.theme.palette();
         fill(memory, 0, 0, width, height, palette.paper);
         fill(
@@ -830,7 +1325,7 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
         );
         let mut hits = Vec::new();
         draw_chrome(
-            memory, &model, palette, width, height, scale, hovered, &mut hits,
+            memory, &model, palette, width, height, scale, hovered, focused, has_focus, &mut hits,
         );
         {
             let mut ui = lock(&context.ui);
@@ -886,8 +1381,12 @@ unsafe fn rounded_fill(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF) {
 }
 
 unsafe fn rounded_stroke(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF) {
+    unsafe { rounded_stroke_width(hdc, rect, radius, color, 1) };
+}
+
+unsafe fn rounded_stroke_width(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF, width: i32) {
     unsafe {
-        let pen = CreatePen(PS_SOLID, 1, color);
+        let pen = CreatePen(PS_SOLID, width.max(1), color);
         let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
         let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         let _ = RoundRect(
@@ -910,6 +1409,7 @@ struct Fonts {
     semibold: HFONT,
     icons: HFONT,
     small: HFONT,
+    caption: HFONT,
 }
 
 impl Fonts {
@@ -920,13 +1420,20 @@ impl Fonts {
                 semibold: font(13.0, 600, scale, w!("Segoe UI")),
                 icons: font(15.0, 400, scale, w!("Segoe MDL2 Assets")),
                 small: font(10.0, 600, scale, w!("Segoe UI")),
+                caption: font(11.0, 400, scale, w!("Segoe UI")),
             }
         }
     }
 
     unsafe fn delete(&self) {
         unsafe {
-            for handle in [self.regular, self.semibold, self.icons, self.small] {
+            for handle in [
+                self.regular,
+                self.semibold,
+                self.icons,
+                self.small,
+                self.caption,
+            ] {
                 let _ = DeleteObject(HGDIOBJ(handle.0));
             }
         }
@@ -995,6 +1502,8 @@ unsafe fn draw_chrome(
     height: i32,
     scale: f64,
     hovered: Option<u32>,
+    focused: Option<u32>,
+    has_focus: bool,
     hits: &mut Vec<HitRegion>,
 ) {
     unsafe {
@@ -1096,7 +1605,11 @@ unsafe fn draw_chrome(
                 } else {
                     fonts.regular
                 },
-                if active { palette.ink } else { palette.muted },
+                if active || tab_hovered {
+                    palette.ink
+                } else {
+                    palette.muted
+                },
                 text_flags,
             );
             hits.push(HitRegion {
@@ -1125,7 +1638,11 @@ unsafe fn draw_chrome(
                     "\u{E8BB}",
                     &icon_rect,
                     fonts.icons,
-                    if active { palette.ink } else { palette.muted },
+                    if active || hovered == Some(close_id) {
+                        palette.ink
+                    } else {
+                        palette.muted
+                    },
                     centered,
                 );
                 hits.push(HitRegion {
@@ -1181,7 +1698,7 @@ unsafe fn draw_chrome(
             (
                 HIT_SETTINGS,
                 "\u{E713}",
-                ShellAction::Navigate("/settings".to_owned()),
+                ShellAction::Navigate(SETTINGS_ROUTE.to_owned()),
             ),
             (HIT_RELOAD, "\u{E72C}", ShellAction::Reload),
             (HIT_OVERFLOW, "\u{E712}", ShellAction::OpenOverflow),
@@ -1238,17 +1755,7 @@ unsafe fn draw_chrome(
         };
         rounded_fill(hdc, &avatar_rect, avatar_size / 2, palette.hover);
         rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
-        let initials = display_name
-            .split_whitespace()
-            .take(2)
-            .filter_map(|part| part.chars().next())
-            .flat_map(char::to_uppercase)
-            .collect::<String>();
-        let initials = if initials.is_empty() {
-            "A".to_owned()
-        } else {
-            initials
-        };
+        let initials = initials_for(&display_name);
         text(
             hdc,
             &initials,
@@ -1276,12 +1783,24 @@ unsafe fn draw_chrome(
             rect: profile_rect,
             action: ShellAction::OpenProfile,
         });
+        if has_focus && let Some(hit) = hits.iter().rev().find(|hit| Some(hit.id) == focused) {
+            let inset = px(2.0, scale);
+            let ring = RECT {
+                left: hit.rect.left + inset,
+                top: hit.rect.top + inset,
+                right: hit.rect.right - inset,
+                bottom: hit.rect.bottom - inset,
+            };
+            rounded_stroke_width(
+                hdc,
+                &ring,
+                tab_radius,
+                palette.accent,
+                px(1.5, scale).max(1),
+            );
+        }
         fonts.delete();
     }
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]
@@ -1354,6 +1873,63 @@ mod tests {
             assert!(!model.visible, "{path}");
             assert!(model.tabs.is_empty(), "{path}");
         }
+    }
+
+    #[test]
+    fn app_settings_route_selects_the_application_face() {
+        assert_eq!(
+            route_title("/settings?tab=app"),
+            "Paramètres de l’application"
+        );
+        assert_eq!(route_title("/settings"), "Réglages");
+        let model = ShellModel::new(status("/settings?tab=app", true));
+        assert_eq!(model.tabs[0].title, "Paramètres de l’application");
+    }
+
+    #[test]
+    fn profile_and_overflow_menus_share_one_settings_destination() {
+        for entries in [
+            profile_menu_entries(&status("/dashboard", true)),
+            overflow_menu_entries(),
+        ] {
+            let settings: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    MenuEntry::Action { id, label, .. } if *id == ID_SETTINGS => {
+                        Some((*id, label.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(settings.len(), 1);
+            assert_eq!(settings[0], (ID_SETTINGS, "Paramètres de l’application"));
+            for entry in entries {
+                if let MenuEntry::Action { label, .. } = entry {
+                    let lower = label.to_lowercase();
+                    assert!(!lower.contains("mise à jour"), "{lower}");
+                    assert!(!lower.contains("démarrer atlas"), "{lower}");
+                    assert!(!lower.contains("mise à jour automatique"), "{lower}");
+                }
+            }
+        }
+        assert_eq!(
+            menu_result(ID_SETTINGS),
+            Some(ShellMenuResult::Navigate(SETTINGS_ROUTE.to_owned()))
+        );
+    }
+
+    #[test]
+    fn atlas_palette_covers_both_themes() {
+        let light = ShellTheme::Light.palette();
+        assert_eq!(light.paper, color(255, 255, 255));
+        assert_eq!(light.ink, color(15, 23, 42));
+        assert_eq!(light.line, color(232, 234, 239));
+        assert_eq!(light.accent, color(10, 10, 10));
+        let dark = ShellTheme::Dark.palette();
+        assert_eq!(dark.paper, color(24, 24, 27));
+        assert_eq!(dark.ink, color(228, 228, 231));
+        assert_eq!(dark.line, color(48, 48, 54));
+        assert_eq!(dark.accent, color(228, 228, 231));
     }
 
     #[test]
