@@ -14,12 +14,22 @@
       };
     } catch { return fallback; }
   };
+  const hideSidebarChrome = () => {
+    try {
+      for (const el of document.querySelectorAll(".ac-sidebar .logo, .ac-sidebar .sidebar-settings-nav")) {
+        if (el.style.getPropertyValue("display") !== "none" || el.style.getPropertyPriority("display") !== "important") {
+          el.style.setProperty("display", "none", "important");
+        }
+      }
+    } catch { /* rail-only chrome is best effort */ }
+  };
   const report = () => {
     try {
       const root = document.documentElement;
       if (!root.classList.contains("atlas-native-shell")) {
         root.classList.add("atlas-native-shell");
       }
+      hideSidebarChrome();
       const name = (localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "").trim();
       const authenticated = !!document.querySelector(".ac-topbar-user-btn") || !!localStorage.getItem("stock_auth_user");
       const state = {

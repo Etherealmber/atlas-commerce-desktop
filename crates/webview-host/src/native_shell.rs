@@ -51,10 +51,11 @@ const ID_HOME: u32 = 102;
 const ID_SETTINGS: u32 = 103;
 const ID_RELOAD: u32 = 104;
 const ID_LOGOUT: u32 = 115;
-const ID_TAB_NEW_GROUP: u32 = 200;
-const ID_TAB_UNGROUP: u32 = 201;
-const ID_TAB_CLOSE: u32 = 202;
-const ID_TAB_GROUP_BASE: u32 = 220;
+const ID_ACTIVE_NEW_GROUP: u32 = 400;
+const ID_ACTIVE_UNGROUP: u32 = 401;
+const ID_ACTIVE_GROUP_MENU: u32 = 402;
+const ID_ACTIVE_CLOSE_TAB: u32 = 403;
+const ID_ACTIVE_GROUP_BASE: u32 = 420;
 const ID_GROUP_TOGGLE: u32 = 300;
 const ID_GROUP_DISSOLVE: u32 = 301;
 const ID_GROUP_COLOR_BASE: u32 = 320;
@@ -69,11 +70,15 @@ const HIT_THEME: u32 = 2002;
 const HIT_RELOAD: u32 = 2003;
 const HIT_OVERFLOW: u32 = 2004;
 const HIT_PROFILE: u32 = 2005;
+const HIT_BACK: u32 = 2006;
+const HIT_FORWARD: u32 = 2007;
+const HIT_MINIMIZE_WINDOW: u32 = 2008;
+const HIT_MAXIMIZE_WINDOW: u32 = 2009;
+const HIT_CLOSE_WINDOW: u32 = 2010;
 const HIT_GROUP_BASE: u32 = 5000;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
 const WM_MBUTTONUP_MSG: u32 = 0x0208;
-const WM_RBUTTONUP_MSG: u32 = 0x0205;
 const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 const GROUP_COLORS: [(u8, u8, u8); 6] = [
     (37, 99, 235),
@@ -110,6 +115,7 @@ impl ShellTheme {
                 hover: color(241, 245, 249),
                 background: color(244, 245, 247),
                 accent: color(10, 10, 10),
+                brand: color(37, 99, 235),
             },
             Self::Dark => Palette {
                 paper: color(24, 24, 27),
@@ -119,6 +125,7 @@ impl ShellTheme {
                 hover: color(39, 39, 42),
                 background: color(17, 17, 19),
                 accent: color(228, 228, 231),
+                brand: color(96, 165, 250),
             },
         }
     }
@@ -133,6 +140,7 @@ struct Palette {
     hover: COLORREF,
     background: COLORREF,
     accent: COLORREF,
+    brand: COLORREF,
 }
 
 const fn color(red: u8, green: u8, blue: u8) -> COLORREF {
@@ -533,9 +541,14 @@ pub enum ShellAction {
     ToggleTheme,
     OpenOverflow,
     OpenProfile,
-    OpenTabMenu(usize),
+    Back,
+    Forward,
     ToggleGroup(usize),
     OpenGroupMenu(usize),
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    CloseWindow,
+    DragWindow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -809,15 +822,28 @@ impl NativeShell {
     }
 
     pub fn open_overflow_menu(&self) -> Option<ShellMenuResult> {
+        let (entries, active, active_group) = {
+            let model = lock(&self.context.model);
+            let active = model.active;
+            let active_group = model.tabs.get(active).and_then(|tab| tab.group);
+            let mut entries = overflow_menu_entries();
+            entries.extend(active_tab_menu_entries(&model));
+            (entries, active, active_group)
+        };
         let command = unsafe {
-            show_custom_menu(
-                self.hwnd,
-                &self.context,
-                ShellAction::OpenOverflow,
-                overflow_menu_entries(),
-            )
+            show_custom_menu(self.hwnd, &self.context, ShellAction::OpenOverflow, entries)
         }?;
-        menu_result(command)
+        match command {
+            ID_ACTIVE_NEW_GROUP => Some(ShellMenuResult::CreateGroup { tab: active }),
+            ID_ACTIVE_UNGROUP => Some(ShellMenuResult::UngroupTab { tab: active }),
+            ID_ACTIVE_CLOSE_TAB => Some(ShellMenuResult::CloseTab(active)),
+            ID_ACTIVE_GROUP_MENU => active_group.and_then(|group| self.open_group_menu(group)),
+            command if command >= ID_ACTIVE_GROUP_BASE => Some(ShellMenuResult::AssignGroup {
+                tab: active,
+                group: (command - ID_ACTIVE_GROUP_BASE) as usize,
+            }),
+            _ => menu_result(command),
+        }
     }
 
     pub fn open_profile_menu(&self) -> Option<ShellMenuResult> {
@@ -831,61 +857,6 @@ impl NativeShell {
             )
         }?;
         menu_result(command)
-    }
-
-    pub fn open_tab_menu(&self, tab_index: usize) -> Option<ShellMenuResult> {
-        let (tab, groups) = {
-            let model = lock(&self.context.model);
-            let tab = model.tabs.get(tab_index)?.clone();
-            (tab, model.groups.clone())
-        };
-        let mut entries = vec![MenuEntry::Action {
-            id: ID_TAB_NEW_GROUP,
-            label: "Nouveau groupe".to_owned(),
-            icon: None,
-        }];
-        for (group, entry) in groups.iter().enumerate() {
-            entries.push(MenuEntry::Action {
-                id: ID_TAB_GROUP_BASE + group as u32,
-                label: if tab.group == Some(group) {
-                    format!("✓ {}", entry.name)
-                } else {
-                    entry.name.clone()
-                },
-                icon: None,
-            });
-        }
-        if tab.group.is_some() {
-            entries.push(MenuEntry::Action {
-                id: ID_TAB_UNGROUP,
-                label: "Quitter le groupe".to_owned(),
-                icon: None,
-            });
-        }
-        entries.push(MenuEntry::Separator);
-        entries.push(MenuEntry::Action {
-            id: ID_TAB_CLOSE,
-            label: "Fermer l’onglet".to_owned(),
-            icon: Some("\u{E8BB}"),
-        });
-        let command = unsafe {
-            show_custom_menu(
-                self.hwnd,
-                &self.context,
-                ShellAction::OpenTabMenu(tab_index),
-                entries,
-            )
-        }?;
-        match command {
-            ID_TAB_NEW_GROUP => Some(ShellMenuResult::CreateGroup { tab: tab_index }),
-            ID_TAB_UNGROUP => Some(ShellMenuResult::UngroupTab { tab: tab_index }),
-            ID_TAB_CLOSE => Some(ShellMenuResult::CloseTab(tab_index)),
-            command if command >= ID_TAB_GROUP_BASE => Some(ShellMenuResult::AssignGroup {
-                tab: tab_index,
-                group: (command - ID_TAB_GROUP_BASE) as usize,
-            }),
-            _ => None,
-        }
     }
 
     pub fn open_group_menu(&self, group_index: usize) -> Option<ShellMenuResult> {
@@ -1023,6 +994,49 @@ fn overflow_menu_entries() -> Vec<MenuEntry> {
             icon: Some("\u{E72C}"),
         },
     ]
+}
+
+fn active_tab_menu_entries(model: &ShellModel) -> Vec<MenuEntry> {
+    let Some(tab) = model.tabs.get(model.active) else {
+        return Vec::new();
+    };
+    let mut entries = vec![MenuEntry::Separator];
+    if model.tabs.len() > 1 {
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_CLOSE_TAB,
+            label: "Fermer l’onglet actif".to_owned(),
+            icon: Some("\u{E8BB}"),
+        });
+    }
+    if tab.group.is_some() {
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_GROUP_MENU,
+            label: "Gérer le groupe actif…".to_owned(),
+            icon: Some("\u{E712}"),
+        });
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_UNGROUP,
+            label: "Quitter le groupe".to_owned(),
+            icon: None,
+        });
+    } else {
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_NEW_GROUP,
+            label: "Créer un groupe pour l’onglet actif".to_owned(),
+            icon: None,
+        });
+    }
+    for (index, group) in model.groups.iter().enumerate() {
+        if Some(index) == tab.group {
+            continue;
+        }
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_GROUP_BASE + index as u32,
+            label: format!("Déplacer vers {}", group.name),
+            icon: None,
+        });
+    }
+    entries
 }
 
 fn profile_menu_entries(status: &ShellStatus) -> Vec<MenuEntry> {
@@ -1170,8 +1184,6 @@ fn anchor_matches(open: &ShellAction, hit: &ShellAction) -> bool {
         return true;
     }
     match (open, hit) {
-        (ShellAction::OpenTabMenu(tab), ShellAction::ActivateTab(index))
-        | (ShellAction::OpenTabMenu(tab), ShellAction::CloseTab(index)) => tab == index,
         (ShellAction::OpenGroupMenu(group), ShellAction::ToggleGroup(index)) => group == index,
         _ => false,
     }
@@ -1184,10 +1196,7 @@ unsafe fn show_custom_menu(
     entries: Vec<MenuEntry>,
 ) -> Option<u32> {
     unsafe {
-        let left_aligned = matches!(
-            open_action,
-            ShellAction::OpenTabMenu(_) | ShellAction::OpenGroupMenu(_)
-        );
+        let left_aligned = matches!(open_action, ShellAction::OpenGroupMenu(_));
         let (palette, scale, anchor) = {
             let palette = lock(&owner_context.model).theme.palette();
             let ui = lock(&owner_context.ui);
@@ -1632,6 +1641,13 @@ unsafe extern "system" fn window_proc(
                 {
                     let _ = SetCapture(hwnd);
                 }
+                if hit.is_none() {
+                    // Empty chrome is the drag surface of the frameless window.
+                    let _ = context
+                        .events
+                        .send(ShellEvent::Action(ShellAction::DragWindow));
+                    let _ = context.wake.send_event(());
+                }
                 let _ = SetFocus(Some(hwnd));
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
@@ -1770,21 +1786,6 @@ unsafe extern "system" fn window_proc(
                     let _ = context
                         .events
                         .send(ShellEvent::Action(ShellAction::CloseTab(index)));
-                    let _ = context.wake.send_event(());
-                }
-                LRESULT(0)
-            }
-            WM_RBUTTONUP_MSG => {
-                let (x, y) = mouse_position(lparam);
-                let action = hit_test(context, x, y).and_then(|hit| match hit.action {
-                    ShellAction::ActivateTab(index) | ShellAction::CloseTab(index) => {
-                        Some(ShellAction::OpenTabMenu(index))
-                    }
-                    ShellAction::ToggleGroup(group) => Some(ShellAction::OpenGroupMenu(group)),
-                    _ => None,
-                });
-                if let Some(action) = action {
-                    let _ = context.events.send(ShellEvent::Action(action));
                     let _ = context.wake.send_event(());
                 }
                 LRESULT(0)
@@ -2095,7 +2096,7 @@ unsafe fn draw_chrome(
         let plus_size = px(30.0, scale);
         let tab_height = px(30.0, scale);
         let tab_gap = px(2.0, scale);
-        let tab_radius = px(4.0, scale);
+        let tab_radius = px(8.0, scale);
         let text_flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
         let centered = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
         let display_name = if model.status.name.trim().is_empty() {
@@ -2111,9 +2112,12 @@ unsafe fn draw_chrome(
         let inner_gap = px(6.0, scale);
         let profile_width = profile_pad * 2 + avatar_size + inner_gap + label_width;
         let action_gap = tiny_gap;
-        let action_count = 4; // home, theme, refresh, overflow
+        let action_count = 6; // back, forward, home, theme, refresh, overflow
         let actions_width = action_count * (button_size + action_gap) + profile_width;
-        let group_left = (width - pad - actions_width).max(pad);
+        let window_control_width = px(40.0, scale);
+        let window_controls_width = window_control_width * 3;
+        let content_right = (width - window_controls_width).max(pad);
+        let group_left = (content_right - pad - actions_width).max(pad);
         let separator_x = group_left - px(8.0, scale);
         if separator_x > pad {
             fill(
@@ -2127,7 +2131,41 @@ unsafe fn draw_chrome(
         }
         let tab_y = ((height - tab_height) / 2).max(0);
         let strip_right = separator_x - px(8.0, scale);
-        let available = (strip_right - pad).max(1);
+        let brand_wide = width >= px(960.0, scale);
+        let brand_size = px(26.0, scale);
+        let brand_width = brand_size + if brand_wide { px(52.0, scale) } else { 0 };
+        let brand_gap = if brand_wide {
+            px(10.0, scale)
+        } else {
+            px(6.0, scale)
+        };
+        let tab_origin = pad + brand_width + brand_gap;
+        let brand_top = ((height - brand_size) / 2).max(0);
+        let mark = RECT {
+            left: pad,
+            top: brand_top,
+            right: pad + brand_size,
+            bottom: brand_top + brand_size,
+        };
+        rounded_fill(hdc, &mark, px(7.0, scale), palette.brand);
+        text(
+            hdc,
+            "A",
+            &mark,
+            fonts.semibold,
+            color(255, 255, 255),
+            centered,
+        );
+        if brand_wide {
+            let word = RECT {
+                left: mark.right + px(6.0, scale),
+                top: tab_y,
+                right: pad + brand_width,
+                bottom: tab_y + tab_height,
+            };
+            text(hdc, "Atlas", &word, fonts.semibold, palette.ink, text_flags);
+        }
+        let available = (strip_right - tab_origin).max(1);
         let visible_tabs = visible_tab_indices(model);
         let tab_count = visible_tabs.len().max(1) as i32;
         let max_tab_width = if model.status.prefs.compact_tabs {
@@ -2141,7 +2179,7 @@ unsafe fn draw_chrome(
             ((available - plus_size - tab_gap - tab_gap * (tab_count - 1)) / tab_count)
                 .clamp(px(72.0, scale), max_tab_width)
         };
-        let mut x = pad;
+        let mut x = tab_origin;
         for index in visible_tabs {
             let tab = &model.tabs[index];
             if x + tab_width > strip_right {
@@ -2216,7 +2254,7 @@ unsafe fn draw_chrome(
                     rect.bottom - accent_h,
                     rect.right - px(4.0, scale),
                     rect.bottom,
-                    palette.accent,
+                    palette.brand,
                 );
             } else if tab_hovered {
                 rounded_fill(hdc, &rect, tab_radius, palette.hover);
@@ -2382,6 +2420,8 @@ unsafe fn draw_chrome(
         let button_top = ((height - button_size) / 2).max(0);
         let mut action_x = group_left;
         let quick = [
+            (HIT_BACK, "\u{E72B}", ShellAction::Back),
+            (HIT_FORWARD, "\u{E72A}", ShellAction::Forward),
             (
                 HIT_HOME,
                 "\u{E80F}",
@@ -2437,7 +2477,7 @@ unsafe fn draw_chrome(
         let profile_rect = RECT {
             left: action_x,
             top: button_top,
-            right: (action_x + profile_width).min(width - px(2.0, scale)),
+            right: (action_x + profile_width).min(content_right - px(2.0, scale)),
             bottom: button_top + button_size,
         };
         if hovered == Some(HIT_PROFILE) {
@@ -2479,6 +2519,75 @@ unsafe fn draw_chrome(
             rect: profile_rect,
             action: ShellAction::OpenProfile,
         });
+        let controls_left = width - window_controls_width;
+        fill(
+            hdc,
+            controls_left,
+            px(8.0, scale),
+            controls_left + px(1.0, scale).max(1),
+            height - px(8.0, scale),
+            palette.line,
+        );
+        for (index, (id, glyph, action, danger)) in [
+            (
+                HIT_MINIMIZE_WINDOW,
+                "\u{E921}",
+                ShellAction::MinimizeWindow,
+                false,
+            ),
+            (
+                HIT_MAXIMIZE_WINDOW,
+                "\u{E922}",
+                ShellAction::ToggleMaximizeWindow,
+                false,
+            ),
+            (HIT_CLOSE_WINDOW, "\u{E8BB}", ShellAction::CloseWindow, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button = RECT {
+                left: controls_left + window_control_width * index as i32,
+                top: 0,
+                right: controls_left + window_control_width * (index as i32 + 1),
+                bottom: height,
+            };
+            if hovered == Some(id) {
+                fill(
+                    hdc,
+                    button.left,
+                    button.top,
+                    button.right,
+                    button.bottom,
+                    if danger {
+                        color(196, 43, 28)
+                    } else {
+                        palette.hover
+                    },
+                );
+            }
+            text(
+                hdc,
+                glyph,
+                &button,
+                fonts.icons,
+                if hovered == Some(id) {
+                    if danger {
+                        color(255, 255, 255)
+                    } else {
+                        palette.ink
+                    }
+                } else {
+                    palette.muted
+                },
+                centered,
+            );
+            hits.push(HitRegion {
+                id,
+                rect: button,
+                action,
+            });
+        }
         if has_focus && let Some(hit) = hits.iter().rev().find(|hit| Some(hit.id) == focused) {
             let inset = px(2.0, scale);
             let ring = RECT {
@@ -2649,17 +2758,64 @@ mod tests {
     }
 
     #[test]
+    fn tab_and_group_actions_live_in_the_left_click_overflow_menu() {
+        let mut model = ShellModel::new(status("/dashboard", true));
+        model.new_tab();
+        let entries = active_tab_menu_entries(&model);
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_CLOSE_TAB,
+                ..
+            }
+        )));
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_NEW_GROUP,
+                ..
+            }
+        )));
+        let active = model.active;
+        let _group = model.create_group_for_tab(active).expect("group");
+        let entries = active_tab_menu_entries(&model);
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_GROUP_MENU,
+                ..
+            }
+        )));
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_UNGROUP,
+                ..
+            }
+        )));
+        assert!(!entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_NEW_GROUP,
+                ..
+            }
+        )));
+    }
+
+    #[test]
     fn atlas_palette_covers_both_themes() {
         let light = ShellTheme::Light.palette();
         assert_eq!(light.paper, color(255, 255, 255));
         assert_eq!(light.ink, color(15, 23, 42));
         assert_eq!(light.line, color(232, 234, 239));
         assert_eq!(light.accent, color(10, 10, 10));
+        assert_eq!(light.brand, color(37, 99, 235));
         let dark = ShellTheme::Dark.palette();
         assert_eq!(dark.paper, color(24, 24, 27));
         assert_eq!(dark.ink, color(228, 228, 231));
         assert_eq!(dark.line, color(48, 48, 54));
         assert_eq!(dark.accent, color(228, 228, 231));
+        assert_eq!(dark.brand, color(96, 165, 250));
     }
 
     #[test]

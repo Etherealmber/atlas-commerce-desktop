@@ -646,7 +646,15 @@ fn reload_webview(webview: &wry::WebView) {
 #[cfg(target_os = "windows")]
 fn toggle_webview_theme(webview: &wry::WebView) {
     let _ = webview.evaluate_script(
-        "document.querySelector('.ac-desktop-dock [data-theme-toggle]')?.click();",
+        r#"(() => {
+  const dockToggle = document.querySelector('.ac-desktop-dock [data-theme-toggle]');
+  if (dockToggle) { dockToggle.click(); return; }
+  const root = document.documentElement;
+  const dark = root.getAttribute('data-theme') === 'dark' || root.classList.contains('theme-dark');
+  const next = dark ? 'light' : 'dark';
+  try { localStorage.setItem('atlas-theme', next); } catch { /* storage unavailable */ }
+  window.dispatchEvent(new Event('atlas-theme-change'));
+})();"#,
     );
 }
 
@@ -704,7 +712,13 @@ fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &N
 }
 
 #[cfg(target_os = "windows")]
-fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &NativeShell) {
+fn handle_native_action(
+    action: ShellAction,
+    webview: &wry::WebView,
+    shell: &NativeShell,
+    window: &tao::window::Window,
+    control_flow: &mut ControlFlow,
+) {
     match action {
         ShellAction::NewTab => {
             let path = shell.new_tab();
@@ -722,6 +736,24 @@ fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &Nat
         }
         ShellAction::Navigate(path) => navigate_webview(webview, &path),
         ShellAction::Reload => reload_webview(webview),
+        ShellAction::MinimizeWindow => {
+            window.set_minimized(true);
+        }
+        ShellAction::ToggleMaximizeWindow => {
+            window.set_maximized(!window.is_maximized());
+        }
+        ShellAction::CloseWindow => {
+            *control_flow = ControlFlow::Exit;
+        }
+        ShellAction::DragWindow => {
+            let _ = window.drag_window();
+        }
+        ShellAction::Back => {
+            let _ = webview.evaluate_script("window.history.back();");
+        }
+        ShellAction::Forward => {
+            let _ = webview.evaluate_script("window.history.forward();");
+        }
         ShellAction::ToggleTheme => toggle_webview_theme(webview),
         ShellAction::OpenOverflow => {
             if let Some(result) = shell.open_overflow_menu() {
@@ -730,11 +762,6 @@ fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &Nat
         }
         ShellAction::OpenProfile => {
             if let Some(result) = shell.open_profile_menu() {
-                handle_native_menu(result, webview, shell);
-            }
-        }
-        ShellAction::OpenTabMenu(index) => {
-            if let Some(result) = shell.open_tab_menu(index) {
                 handle_native_menu(result, webview, shell);
             }
         }
@@ -831,9 +858,14 @@ pub fn run_with_bridge(
         })),
     ));
     let settings_handler = Arc::clone(&desktop_settings);
-    let window = WindowBuilder::new()
+    let mut window_builder = WindowBuilder::new()
         .with_title("Atlas Commerce")
-        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0));
+    #[cfg(target_os = "windows")]
+    {
+        window_builder = window_builder.with_decorations(false);
+    }
+    let window = window_builder
         .build(&event_loop)
         .map_err(|error| format!("window unavailable: {error}"))?;
 
@@ -1172,7 +1204,7 @@ pub fn run_with_bridge(
                     }
                 }
                 ShellEvent::Action(action) => {
-                    handle_native_action(action, &webview, &native_shell);
+                    handle_native_action(action, &webview, &native_shell, &window, control_flow);
                     sync_webview_layout(&webview, &native_shell, &window);
                 }
             }
