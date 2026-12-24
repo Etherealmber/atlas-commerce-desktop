@@ -317,6 +317,9 @@ jobs:
             exit $LASTEXITCODE
           }
           Get-ChildItem "$env:RUNNER_TEMP\inno-check" | Tee-Object -Append packaging-windows.log
+      - name: Exercise PowerShell installer execution engine
+        shell: pwsh
+        run: ./tests/windows-installer-engine.ps1
       - name: Exercise a real per-user Inno upgrade
         if: steps.inno.outcome == 'success'
         shell: pwsh

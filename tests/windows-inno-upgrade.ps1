@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-health-fixture.ps1')
+. (Join-Path $PSScriptRoot '..\scripts\windows-installer-engine.ps1')
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $work = Join-Path $env:RUNNER_TEMP ('atlas-upgrade-' + [guid]::NewGuid().ToString('N'))
 $install = Join-Path $work 'installed'
@@ -22,12 +23,9 @@ try {
     $old = Join-Path $build 'atlas-commerce-desktop-v0.0.1-setup.exe'
     # An unreachable origin must fail before installing any executable.
     $badArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/SERVERURL=http://127.0.0.1:1', "/DIR=`"$install`"")
-    $bad = Start-Process -FilePath $old -ArgumentList $badArgs -PassThru
-    if (-not $bad.WaitForExit(60000)) {
-        Stop-Process -Id $bad.Id -Force -ErrorAction SilentlyContinue
-        throw 'Unreachable-server installer did not exit within 60 seconds.'
-    }
-    if ($bad.ExitCode -eq 0 -or (Test-Path (Join-Path $install 'atlas-commerce-desktop.exe'))) {
+    $badExit = Invoke-AtlasInstallerEngine -FilePath $old -ArgumentList $badArgs -Kind inno `
+        -Label 'Installation avec serveur indisponible' -TimeoutSeconds 60 -NoAnimation -AllowFailure
+    if ($badExit -eq 0 -or (Test-Path (Join-Path $install 'atlas-commerce-desktop.exe'))) {
         throw 'Unreachable server must block fresh installation.'
     }
     $url = $fixture.Url
@@ -35,12 +33,9 @@ try {
     foreach ($setup in @($old, $CurrentSetup)) {
         $setupArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$install`"")
         if ($first) { $setupArgs += "/SERVERURL=$url" }
-        $process = Start-Process -FilePath $setup -ArgumentList $setupArgs -PassThru
-        if (-not $process.WaitForExit(120000)) {
-            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            throw 'Installer did not exit within 120 seconds.'
-        }
-        if ($process.ExitCode -ne 0) { throw "Setup failed: $($process.ExitCode)" }
+        $exitCode = Invoke-AtlasInstallerEngine -FilePath $setup -ArgumentList $setupArgs -Kind inno `
+            -Label ("Installation de " + (Split-Path $setup -Leaf)) -TimeoutSeconds 120 -NoAnimation
+        if ($exitCode -ne 0) { throw "Setup failed: $exitCode" }
         if (-not (Test-Path (Join-Path $install 'atlas-commerce-desktop.exe'))) { throw 'Installed executable missing' }
         if (-not (Test-Path (Join-Path $install 'web-dist\index.html'))) { throw 'Installed web-dist bundle missing' }
         $choiceFile = Join-Path $install 'server.json'
@@ -66,8 +61,10 @@ finally {
     if ($fixture) { Stop-Process -Id $fixture.Process.Id -ErrorAction SilentlyContinue }
     $uninstaller = Join-Path $install 'unins000.exe'
     if (Test-Path $uninstaller) {
-        $process = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
-        if ($process.ExitCode -ne 0) { throw "Test uninstall failed: $($process.ExitCode)" }
+        $uninstallExit = Invoke-AtlasInstallerEngine -FilePath $uninstaller `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Kind inno `
+            -Label 'Désinstallation de test' -NoAnimation -AllowFailure
+        if ($uninstallExit -ne 0) { throw "Test uninstall failed: $uninstallExit" }
     }
     if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 }

@@ -30,9 +30,10 @@ offline mode or used to claim web parity.
 
 ## UI parity strategy
 
-The target is the exact pinned `web/atlas-commerce` React + Vite `dist/` bundle
-rendered in a Rust WebView shell, not a native rewrite of web buttons, settings,
-tokens or menus. Rust provides the backend and typed IPC, vault, storage, sync
+The target is the compiled web core React + Vite bundle in
+`crates/webview-host/web-dist`, rendered in a Rust WebView shell, not a native
+rewrite of web buttons, settings, tokens or menus. Rust provides the backend and
+typed IPC, vault, storage, sync
 and OS integration. Local packaged assets, a restricted origin and CSP, and a
 validated IPC boundary are prerequisites. This slice adds a bounded local
 bundle resolver (`atlas_core::web_dist`) and promotes the Wry host to the
@@ -43,8 +44,8 @@ bundle or a WebView start failure all report an explicit reason and use the
 egui/fastframe fallback instead. Linux stays egui at compile time: Wry's
 GTK/WebKit2GTK 4.1 backend is not installed across the current CI and CodeQL
 Linux setup, so the Linux host binary prints that fact and exits rather than
-faking a WebView. The web submodule and the committed
-`crates/webview-host/web-dist` resources are the verified bundle for merged
+faking a WebView. The committed `crates/webview-host/web-dist` resources are
+the verified compiled bundle for merged
 web-core PR #365 at `2d13e5fa609a0f6c1b7c8ffd1c27d5dd34386c3a`. Using the same
 bundle is intended to preserve UI behavior, not evidence of 100% parity until
 packaged platform behavior and interactions are measured. The existing egui
@@ -82,7 +83,47 @@ strips `token` / `access_token` / `refresh_token` fields from JSON responses,
 and refuses direct proxy access to the token-issuing login, OTP, link, role
 refresh, WebAuthn verification and demo-start endpoints. The proxy is limited
 to `/api/` paths, an allowlist of request/response headers, 16 KiB paths,
-32 MiB request bodies and 64 MiB response bodies.
+32 MiB request bodies and 64 MiB response bodies. Streaming responses
+(`text/event-stream`) are refused explicitly with
+`501 desktop_streaming_unsupported` rather than buffered forever. The JSON
+`apiRequest` wrapper rejects binary responses with
+`415 desktop_binary_unsupported` (the direct `/api/*` route preserves raw binary
+bytes exactly). Upstream error statuses pass through unchanged; oversized
+requests are rejected with `413` before reaching upstream and oversized
+responses become `502 desktop_proxy_unavailable`. The real-frontend smoke
+now checks error-status forwarding, raw binary bytes via direct fetch, the
+binary/streaming guards via `apiRequest`, and a 33 MiB request rejected on
+both routes without reaching the mock server.
+
+The preload also mirrors proxy transport failures (and timeout/cancel errors)
+into `navigator.onLine` plus real `online`/`offline` events. That turns the
+existing OfflineBanner and the web's `isOnline()` gate (including its queued
+inventory operations) into working desktop offline indicators. A failed API
+call returns `desktop_proxy_unavailable`, the next successful API call restores
+online state, and the vault-backed session remains readable while offline.
+The real-frontend smoke exercises failure and recovery through both
+`apiRequest` and direct `/api/*`. The web frontend's local business cache and
+offline queue remain IndexedDB-based; Rust `LocalStore` is still not mounted
+into the Wry shell, so local SQLite business reads are not part of this proof.
+
+Desktop-owned chrome is injected by `DESKTOP_CHROME_SCRIPT`: a compact top tab
+strip with per-tab close, new-tab, home/settings/reload quick actions and
+profile/account menus, replacing neither the web routes nor the token-free
+session model. On `/settings` it adds an "Atlas Desktop" card backed by the
+closed `POST /__atlas/settings` endpoint. The card supports update check,
+silent install, auto-download, automatic silent updates, and login-item
+autostart. Host settings reuse `atlas_core::Settings` (including the new
+`update_auto_silent` opt-in), the signed/checksummed `fastframe-update`
+pipeline and `fastframe-autostart`; smoke mode uses a disposable settings file
+with network updates disabled, so tests exercise the state/toggles and never
+download or install anything.
+
+Windows installer test execution now goes through
+`scripts/windows-installer-engine.ps1`: a PowerShell process adapter with
+uniform silent Inno/MSI arguments, timeout and exit-code checks, and an
+interactive terminal progress animation. Packaging's real Inno upgrade and
+mixed MSI/Inno tests call it, and the engine self-test runs before them. The
+shipped native installers and the runtime updater helper are unchanged.
 
 The `--smoke-auth` integration test now drives the real rendered Login form:
 it fills the username/password fields, waits for the OTP form, fills the code,
@@ -94,8 +135,8 @@ logout, with no sentinel marker crossing upstream. The smoke also monitors
 `Storage.setItem` for `stock_auth_token` (zero writes), scans browser storage
 for password/OTP/sentinel, checks Rust smoke stdout/stderr for raw token,
 password and OTP, and checks the in-memory vault saw exactly one save and one
-remove. It runs locally and on the Windows CI runner; macOS CI attempts the
-same real-window probe. This verifies the mock-server path only: no production
+remove. It runs locally and passed on both the Windows and macOS CI runners.
+This verifies the mock-server path only: no production
 backend login, real production OTP delivery, signed release installer, or
 per-engine CSP attack suite is claimed.
 
@@ -106,7 +147,8 @@ Linux compile-time gate. `private_sqlite_file` Windows ACL enforcement is still
 the documented fail-closed typed `Unsupported` path (needs Win32 reparse-point,
 token-SID, `SetEntriesInAclW` and protected-DACL handling reviewed on a Windows
 runner); deep-link and start-hidden launches still use the explicit logged egui
-fallback. The verified bundle is committed at `crates/webview-host/web-dist`
+fallback, with dedicated `startup_handoff_tests` covering the reason precedence
+and log lines. The verified bundle is committed at `crates/webview-host/web-dist`
 and the Windows Inno/MSI installers and macOS app bundle copy it beside the
 executable; packaging uploads the host binary separately and keeps Linux on the
 egui path.

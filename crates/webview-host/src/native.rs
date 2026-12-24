@@ -10,17 +10,31 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::bridge::{
     ApiProxyCall, ApiProxyDispatcher, ApiProxyReply, ApiProxyRequest, DesktopBridge, IpcDispatcher,
 };
-use atlas_core::desktop_ipc_contract::{Response, parse_request};
+use crate::desktop_settings::{DesktopSettings, DesktopSettingsCommand};
+#[cfg(target_os = "windows")]
+use crate::native_shell::{
+    NativeShell, ShellAction, ShellEvent, ShellMenuResult, ShellModel, ShellStatus,
+    TOOLBAR_HEIGHT_LOGICAL,
+};
+use atlas_core::desktop_ipc_contract::{Response, SessionState, parse_request};
 use atlas_core::web_dist::{API_PROXY_PATH, IPC_PATH, WebBundle, WebBundleError};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::run_return::EventLoopExtRunReturn;
+#[cfg(target_os = "windows")]
+use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
+#[cfg(target_os = "windows")]
+use wry::Rect;
+#[cfg(target_os = "windows")]
+use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Method, Response as HttpResponse, StatusCode, header::CONTENT_TYPE};
 use wry::{WebContext, WebViewBuilder};
 
@@ -30,6 +44,45 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 (() => {
   const pending = new Map();
   let nextId = 1;
+  let desktopOnline = true;
+  const setDesktopOnline = (next) => {
+    if (desktopOnline === next) return;
+    desktopOnline = next;
+    try { window.dispatchEvent(new Event(next ? "online" : "offline")); } catch { /* */ }
+  };
+  try {
+    const navigatorProto = typeof Navigator !== "undefined" ? Navigator.prototype : null;
+    if (navigatorProto) Object.defineProperty(navigatorProto, "onLine", { configurable: true, get: () => desktopOnline });
+  } catch { /* older engines keep the native flag */ }
+  const nativeFetch = window.fetch.bind(window);
+  const isApiUrl = (input) => {
+    try {
+      const raw = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : "");
+      const url = new URL(raw, location.href);
+      return url.origin === location.origin && url.pathname.startsWith("/api/");
+    } catch { return false; }
+  };
+  window.fetch = async (input, init) => {
+    const apiCall = isApiUrl(input);
+    try {
+      const response = await nativeFetch(input, init);
+      if (apiCall) {
+        if (response.status === 502 || response.status === 504) {
+          try {
+            const payload = await response.clone().json();
+            const code = payload && payload.code;
+            setDesktopOnline(!(code === "desktop_proxy_unavailable" || code === "desktop_proxy_timeout"));
+          } catch { setDesktopOnline(true); }
+        } else {
+          setDesktopOnline(true);
+        }
+      }
+      return response;
+    } catch (error) {
+      if (apiCall) setDesktopOnline(false);
+      throw error;
+    }
+  };
   async function request(operation, fields) {
     const id = nextId++;
     const response = await fetch("/__atlas/ipc", {
@@ -39,22 +92,53 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
       body: JSON.stringify({ version: 2, id, operation, ...fields }),
     });
     if (!response.ok) throw new Error("desktop_ipc_unavailable");
-    return await response.json();
+    const result = await response.json();
+    if (result?.status === "error" && (result.error === "transport" || result.error === "timeout")) {
+      setDesktopOnline(false);
+    } else if (result?.status === "ok" && (operation === "login" || operation === "verify_otp")) {
+      setDesktopOnline(true);
+    }
+    return result;
   }
   async function apiRequest(input) {
-    const response = await fetch("/__atlas/api", {
+    let response;
+    try {
+      response = await fetch("/__atlas/api", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: String(input?.path || ""),
+          method: String(input?.method || "GET"),
+          headers: input?.headers || {},
+          body: typeof input?.body === "string" ? input.body : null,
+        }),
+        signal: input?.signal,
+      });
+    } catch (error) {
+      setDesktopOnline(false);
+      throw error;
+    }
+    if (!response.ok) throw new Error("desktop_api_unavailable");
+    const result = await response.json();
+    if (result && typeof result.status === "number") {
+      const code = result.body && result.body.code;
+      if ((result.status === 502 || result.status === 504) && (code === "desktop_proxy_unavailable" || code === "desktop_proxy_timeout")) {
+        setDesktopOnline(false);
+      } else if (result.status > 0) {
+        setDesktopOnline(true);
+      }
+    }
+    return result;
+  }
+  async function settingsCommand(command, fields) {
+    const response = await fetch("/__atlas/settings", {
       method: "POST",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        path: String(input?.path || ""),
-        method: String(input?.method || "GET"),
-        headers: input?.headers || {},
-        body: typeof input?.body === "string" ? input.body : null,
-      }),
-      signal: input?.signal,
+      body: JSON.stringify(Object.assign({ action: command }, fields || {})),
     });
-    if (!response.ok) throw new Error("desktop_api_unavailable");
+    if (!response.ok) throw new Error("desktop_settings_unavailable");
     return await response.json();
   }
   window.atlasDesktop = Object.freeze({
@@ -64,10 +148,19 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
     getSessionStatus: () => request("get_session_status", {}),
     logout: () => request("logout", {}),
     apiRequest,
+    getDesktopSettings: () => settingsCommand("get_state", {}),
+    checkForUpdate: () => settingsCommand("check_for_update", {}),
+    installUpdate: () => settingsCommand("install_update", {}),
+    setAutoDownload: (enabled) => settingsCommand("set_auto_download", { enabled: !!enabled }),
+    setAutoSilent: (enabled) => settingsCommand("set_auto_silent", { enabled: !!enabled }),
+    setAutostart: (enabled) => settingsCommand("set_autostart", { enabled: !!enabled }),
   });
 })();
 "#;
 
+/// Non-secret route/theme/profile reporter for the native Rust chrome. It never
+/// creates DOM and never reads or writes a session credential.
+const SHELL_STATE_SCRIPT: &str = include_str!("shell_state.js");
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
 /// trip. The title is the only signal read by Rust; no credential is involved.
@@ -115,7 +208,7 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
   };
   window.addEventListener("error", (event) => fail("window-error", event.message));
   window.addEventListener("unhandledrejection", (event) => fail("rejection", event.reason?.message || event.reason));
-  setTimeout(() => fail("timeout", "real-frontend auth probe did not finish"), 50000);
+  setTimeout(() => fail("timeout", "real-frontend auth probe did not finish"), 65000);
   const config = window.__atlasSmokeAuth;
   const phase = (() => { try { return sessionStorage.getItem("atlas-smoke-phase") || "login"; } catch { return "login"; } })();
   const tokenWrites = [];
@@ -202,6 +295,77 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     }
     if (Object.prototype.hasOwnProperty.call(authenticated, "token")) throw new Error("token_exposed_to_frontend");
     assertNoTokenStorage();
+    if (document.querySelector("#atlas-desktop-tabs, #atlas-desktop-settings, .atlas-desktop-chrome-menu")) throw new Error("js_chrome_still_injected");
+    await waitFor(() => document.documentElement.classList.contains("atlas-native-shell") && getComputedStyle(document.querySelector(".ac-desktop-dock")).display === "none", 5000, "native_shell_single_topbar");
+    const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
+    if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
+    const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
+    if (!autoDownloadOn?.autoDownload) throw new Error("desktop_auto_download_toggle_failed");
+    const autoSilentOn = await window.atlasDesktop.setAutoSilent(true);
+    if (!autoSilentOn?.autoSilent || !autoSilentOn?.autoDownload) throw new Error("desktop_auto_silent_toggle_failed");
+    const autoSilentOff = await window.atlasDesktop.setAutoSilent(false);
+    if (autoSilentOff?.autoSilent) throw new Error("desktop_auto_silent_off_failed");
+    const autoDownloadOff = await window.atlasDesktop.setAutoDownload(false);
+    if (autoDownloadOff?.autoDownload) throw new Error("desktop_auto_download_off_failed");
+    if (!window.atlasDesktop.getDesktopSettings || !window.atlasDesktop.checkForUpdate || !window.atlasDesktop.installUpdate) throw new Error("desktop_update_actions_missing");
+    const routeBeforeAppSettings = location.pathname + location.search;
+    window.history.pushState(null, "", "/settings?tab=app");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    const appSettings = await waitFor(() => {
+      const panel = document.querySelector('[data-atlas-desktop-settings="true"]');
+      return panel && panel.textContent?.includes("Télécharger automatiquement") ? panel : null;
+    }, 12000, "desktop_app_settings_visible");
+    if (!appSettings.offsetParent) throw new Error("desktop_app_settings_hidden");
+    if (!appSettings.textContent?.includes("Paramètres de l’application") || !appSettings.textContent?.includes("Télécharger automatiquement")) throw new Error("desktop_app_settings_content_missing");
+    if (appSettings.querySelectorAll('input[type="checkbox"]').length < 5 || !appSettings.querySelector('select[aria-label="Page d’ouverture d’un nouvel onglet"]')) throw new Error("desktop_app_settings_controls_missing");
+    if (!document.querySelector('[data-atlas-settings-panel="app"]')) throw new Error("desktop_app_settings_panel_not_active");
+    window.history.pushState(null, "", routeBeforeAppSettings);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await waitFor(() => location.pathname + location.search === routeBeforeAppSettings, 10000, "desktop_leave_app_settings");
+    const errorViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/error", method: "GET" });
+    if (errorViaApi?.status !== 422 || errorViaApi?.body?.code !== "VALIDATION_TEST") throw new Error("api_error_status_not_forwarded");
+    if (JSON.stringify(errorViaApi).includes("must-not-leak")) throw new Error("api_error_token_not_redacted");
+    const errorViaFetch = await fetch("/api/proxy/error");
+    const errorFetchBody = await errorViaFetch.json();
+    if (errorViaFetch.status !== 422 || errorFetchBody?.code !== "VALIDATION_TEST") throw new Error("direct_error_status_not_forwarded");
+    if (JSON.stringify(errorFetchBody).includes("must-not-leak")) throw new Error("direct_error_token_not_redacted");
+    const binaryViaFetch = await fetch("/api/proxy/binary");
+    const binaryBytes = Array.from(new Uint8Array(await binaryViaFetch.arrayBuffer()));
+    if (binaryViaFetch.status !== 200 || binaryViaFetch.headers.get("content-type") !== "application/octet-stream" || JSON.stringify(binaryBytes) !== JSON.stringify([0, 1, 2, 127, 128, 255, 10, 13])) throw new Error("direct_binary_not_preserved");
+    const binaryViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/binary", method: "GET" });
+    if (binaryViaApi?.status !== 415 || binaryViaApi?.body?.code !== "desktop_binary_unsupported") throw new Error("api_binary_guard_missing");
+    const streamViaApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/stream", method: "GET" });
+    if (streamViaApi?.status !== 501 || streamViaApi?.body?.code !== "desktop_streaming_unsupported" || JSON.stringify(streamViaApi).includes("still-open")) throw new Error("api_stream_guard_missing");
+    const streamViaFetch = await fetch("/api/proxy/stream");
+    const streamFetchBody = await streamViaFetch.json();
+    if (streamViaFetch.status !== 501 || streamFetchBody?.code !== "desktop_streaming_unsupported") throw new Error("direct_stream_guard_missing");
+    const oversizedApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/oversized", method: "GET" });
+    if (oversizedApi?.status !== 502 || oversizedApi?.body?.code !== "desktop_proxy_unavailable") throw new Error("api_oversized_response_not_rejected");
+    const oversizedFetch = await fetch("/api/proxy/oversized");
+    const oversizedFetchBody = await oversizedFetch.json();
+    if (oversizedFetch.status !== 502 || oversizedFetchBody?.code !== "desktop_proxy_unavailable") throw new Error("direct_oversized_response_not_rejected");
+    const hugeRequest = "x".repeat(33 * 1024 * 1024);
+    let oversizedApiRejected = false;
+    try { await window.atlasDesktop.apiRequest({ path: "/api/proxy/should-not-reach", method: "POST", headers: { "content-type": "text/plain" }, body: hugeRequest }); } catch { oversizedApiRejected = true; }
+    if (!oversizedApiRejected) throw new Error("api_oversized_request_not_rejected");
+    const oversizedDirect = await fetch("/api/proxy/should-not-reach", { method: "POST", headers: { "content-type": "text/plain" }, body: hugeRequest });
+    if (oversizedDirect.status !== 413) throw new Error("direct_oversized_request_status_" + oversizedDirect.status);
+    const connectivityEvents = [];
+    window.addEventListener("offline", () => connectivityEvents.push("offline"));
+    window.addEventListener("online", () => connectivityEvents.push("online"));
+    const offlineApi = await window.atlasDesktop.apiRequest({ path: "/api/proxy/offline", method: "GET" });
+    if (offlineApi?.status !== 502 || offlineApi?.body?.code !== "desktop_proxy_unavailable") throw new Error("offline_api_error_missing");
+    if (navigator.onLine !== false || !connectivityEvents.includes("offline")) throw new Error("offline_signal_missing_for_api_request");
+    await waitFor(() => document.querySelector(".atlas-offline"), 4000, "offline_indicator");
+    const offlineSession = await window.atlasDesktop.getSessionStatus();
+    if (offlineSession?.status !== "ok" || offlineSession?.session?.state !== "authenticated") throw new Error("vault_session_lost_offline");
+    const onlineAgain = await window.atlasDesktop.apiRequest({ path: "/api/auth/me", method: "GET" });
+    if (onlineAgain?.status !== 200 || navigator.onLine !== true || connectivityEvents[connectivityEvents.length - 1] !== "online") throw new Error("online_recovery_missing_for_api_request");
+    await waitFor(() => !document.querySelector(".atlas-offline"), 4000, "offline_indicator_clear");
+    await fetch("/api/proxy/offline").catch(() => {});
+    if (navigator.onLine !== false || connectivityEvents[connectivityEvents.length - 1] !== "offline") throw new Error("offline_signal_missing_for_direct_fetch");
+    const onlineDirect = await fetch("/api/auth/device-status", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    if (onlineDirect.status !== 200 || navigator.onLine !== true || connectivityEvents[connectivityEvents.length - 1] !== "online") throw new Error("online_recovery_missing_for_direct_fetch");
     sessionStorage.setItem("atlas-smoke-phase", "logout-expected");
     const userButton = await waitFor(() => document.querySelector(".ac-topbar-user-btn"), 10000, "user_menu_button");
     userButton.click();
@@ -312,6 +476,16 @@ fn asset_response(
 
 /// Upper bound enforced by the worker for every IPC request.
 pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const DESKTOP_SETTINGS_PATH: &str = "/__atlas/settings";
+const SHELL_STATE_PATH: &str = "/__atlas/shell-state";
+
+fn startup_path(authenticated: bool) -> &'static str {
+    if authenticated {
+        "/dashboard"
+    } else {
+        "/login"
+    }
+}
 
 fn encode_response(response: Response) -> HttpResponse<Cow<'static, [u8]>> {
     match response.to_json() {
@@ -359,14 +533,38 @@ fn api_proxy_http_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u
 }
 
 fn api_proxy_json_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u8]>> {
-    let is_json = reply
-        .headers
-        .get("content-type")
-        .is_some_and(|value| is_json_media_type(value));
-    let body = if is_json {
+    let content_type = reply.headers.get("content-type").map(String::as_str);
+    let media_type = content_type
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_json = content_type.is_some_and(is_json_media_type);
+    let is_text = content_type.is_none()
+        || media_type.starts_with("text/")
+        || media_type.ends_with("+xml")
+        || matches!(
+            media_type.as_str(),
+            "application/xml" | "application/javascript" | "application/x-www-form-urlencoded"
+        );
+    let body = if reply.body.is_empty() {
+        // Empty responses keep their real status (204/304/etc.) regardless of
+        // the declared media type; there are no binary bytes to lose.
+        serde_json::Value::String(String::new())
+    } else if is_json {
         serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap_or(serde_json::Value::Null)
+    } else if is_text {
+        let Ok(text) = std::str::from_utf8(&reply.body) else {
+            return api_proxy_binary_unsupported();
+        };
+        serde_json::Value::String(text.to_owned())
     } else {
-        serde_json::Value::String(String::from_utf8_lossy(&reply.body).into_owned())
+        // `DesktopApiResponse.body` is a JSON value. Do not silently turn
+        // arbitrary binary bytes into lossy UTF-8: the direct `/api/*` route
+        // forwards raw bytes exactly, while the JSON wrapper rejects them.
+        return api_proxy_binary_unsupported();
     };
     let envelope = serde_json::json!({
         "status": reply.status,
@@ -379,6 +577,175 @@ fn api_proxy_json_response(reply: ApiProxyReply) -> HttpResponse<Cow<'static, [u
             StatusCode::INTERNAL_SERVER_ERROR,
             br#"{"error":"response_unavailable"}"#,
         ),
+    }
+}
+
+fn api_proxy_binary_unsupported() -> HttpResponse<Cow<'static, [u8]>> {
+    let error = serde_json::json!({
+        "status": 415_u16,
+        "headers": { "content-type": "application/json; charset=utf-8" },
+        "body": {
+            "success": false,
+            "code": "desktop_binary_unsupported",
+            "error": "Utilisez le fetch direct pour les réponses binaires."
+        }
+    });
+    match serde_json::to_vec(&error) {
+        Ok(bytes) => response_json(bytes),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            br#"{"error":"response_unavailable"}"#,
+        ),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn webview_bounds(window: &tao::window::Window, chrome_visible: bool) -> Rect {
+    let size = window.inner_size();
+    let scale = window.scale_factor().max(0.5);
+    let top = if chrome_visible {
+        TOOLBAR_HEIGHT_LOGICAL
+    } else {
+        0.0
+    };
+    let width = (size.width as f64 / scale).max(1.0);
+    let height = (size.height as f64 / scale - top).max(1.0);
+    Rect {
+        position: LogicalPosition::new(0.0, top).into(),
+        size: LogicalSize::new(width, height).into(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_webview_layout(webview: &wry::WebView, shell: &NativeShell, window: &tao::window::Window) {
+    let size = window.inner_size();
+    // Minimizing a Tao window reports a zero-sized client. Keep the last
+    // visible bounds instead of squeezing both children into a 1x1 mobile
+    // shell viewport; Windows will report the restored size again.
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    shell.resize(size.width as i32, size.height as i32, window.scale_factor());
+    let _ = webview.set_bounds(webview_bounds(window, shell.visible()));
+}
+
+#[cfg(target_os = "windows")]
+fn navigate_webview(webview: &wry::WebView, path: &str) {
+    let path = serde_json::to_string(path).unwrap_or_else(|_| "\"/dashboard\"".to_owned());
+    let js = format!(
+        "(() => {{ const target = {path}; if (location.pathname + location.search !== target) {{ window.history.pushState(null, '', target); window.dispatchEvent(new PopStateEvent('popstate')); }} }})();"
+    );
+    let _ = webview.evaluate_script(&js);
+}
+
+#[cfg(target_os = "windows")]
+fn reload_webview(webview: &wry::WebView) {
+    let _ = webview.evaluate_script("window.location.reload();");
+}
+
+#[cfg(target_os = "windows")]
+fn toggle_webview_theme(webview: &wry::WebView) {
+    let _ = webview.evaluate_script(
+        "document.querySelector('.ac-desktop-dock [data-theme-toggle]')?.click();",
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn logout_webview(webview: &wry::WebView) {
+    let _ = webview.evaluate_script(
+        "(() => { const done = () => window.location.assign('/login'); try { Promise.resolve(window.atlasDesktop?.logout()).then(done, done); } catch { done(); } })();",
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn should_route_to_dashboard(status: &ShellStatus) -> bool {
+    if !status.authenticated {
+        return false;
+    }
+    let path = status.path.split('?').next().unwrap_or("/");
+    matches!(path, "" | "/" | "/welcome" | "/home" | "/landing")
+}
+
+#[cfg(target_os = "windows")]
+fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &NativeShell) {
+    match result {
+        ShellMenuResult::NewTab => {
+            let path = shell.new_tab();
+            navigate_webview(webview, &path);
+        }
+        ShellMenuResult::ResetTabs => shell.reset_tabs(),
+        ShellMenuResult::Navigate(path) => navigate_webview(webview, &path),
+        ShellMenuResult::Reload => reload_webview(webview),
+        ShellMenuResult::Logout => logout_webview(webview),
+        ShellMenuResult::CreateGroup { tab } => {
+            shell.create_group_for_tab(tab);
+        }
+        ShellMenuResult::AssignGroup { tab, group } => {
+            shell.assign_group(tab, Some(group));
+        }
+        ShellMenuResult::UngroupTab { tab } => {
+            shell.assign_group(tab, None);
+        }
+        ShellMenuResult::CloseTab(index) => {
+            if let Some(path) = shell.close_tab(index) {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellMenuResult::ToggleGroup(group) => {
+            shell.toggle_group(group);
+        }
+        ShellMenuResult::SetGroupColor { group, color } => {
+            shell.set_group_color(group, color);
+        }
+        ShellMenuResult::DissolveGroup { group } => {
+            shell.dissolve_group(group);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &NativeShell) {
+    match action {
+        ShellAction::NewTab => {
+            let path = shell.new_tab();
+            navigate_webview(webview, &path);
+        }
+        ShellAction::ActivateTab(index) => {
+            if let Some(path) = shell.activate_tab(index) {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellAction::CloseTab(index) => {
+            if let Some(path) = shell.close_tab(index) {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellAction::Navigate(path) => navigate_webview(webview, &path),
+        ShellAction::Reload => reload_webview(webview),
+        ShellAction::ToggleTheme => toggle_webview_theme(webview),
+        ShellAction::OpenOverflow => {
+            if let Some(result) = shell.open_overflow_menu() {
+                handle_native_menu(result, webview, shell);
+            }
+        }
+        ShellAction::OpenProfile => {
+            if let Some(result) = shell.open_profile_menu() {
+                handle_native_menu(result, webview, shell);
+            }
+        }
+        ShellAction::OpenTabMenu(index) => {
+            if let Some(result) = shell.open_tab_menu(index) {
+                handle_native_menu(result, webview, shell);
+            }
+        }
+        ShellAction::ToggleGroup(group) => {
+            shell.toggle_group(group);
+        }
+        ShellAction::OpenGroupMenu(group) => {
+            if let Some(result) = shell.open_group_menu(group) {
+                handle_native_menu(result, webview, shell);
+            }
+        }
     }
 }
 
@@ -412,21 +779,113 @@ pub fn run_with_bridge(
     extra_smoke_script: Option<&str>,
 ) -> Result<(), String> {
     let bundle = Arc::new(WebBundle::open(dist).map_err(|error| error.to_string())?);
-    let bootstrap = serde_json::to_string(&bridge.session_projection())
+    let bootstrap_projection = bridge.session_projection();
+    let (initial_path, _initial_name, _initial_role, _initial_authenticated) =
+        match &bootstrap_projection {
+            SessionState::Authenticated {
+                username,
+                role,
+                display_name,
+                ..
+            } => (
+                startup_path(true).to_owned(),
+                if display_name.trim().is_empty() {
+                    username.clone()
+                } else {
+                    display_name.clone()
+                },
+                role.clone(),
+                true,
+            ),
+            SessionState::Anonymous => (
+                startup_path(false).to_owned(),
+                String::new(),
+                String::new(),
+                false,
+            ),
+        };
+    let bootstrap = serde_json::to_string(&bootstrap_projection)
         .unwrap_or_else(|_| r#"{"state":"anonymous"}"#.to_owned());
     let ipc = IpcDispatcher::spawn(Arc::clone(&bridge), IPC_REQUEST_TIMEOUT);
     let api_proxy = ApiProxyDispatcher::spawn(bridge, IPC_REQUEST_TIMEOUT);
+    let exit_requested = Arc::new(AtomicBool::new(false));
+    let settings_path = if smoke_test {
+        let path = std::env::temp_dir().join(format!(
+            "atlas-webview-smoke-settings-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    } else {
+        atlas_core::AppPaths::discover().settings_file()
+    };
     let mut event_loop: EventLoop<()> = EventLoop::new();
     let loop_proxy = event_loop.create_proxy();
+    let wake_proxy = loop_proxy.clone();
+    let desktop_settings = Arc::new(DesktopSettings::new(
+        settings_path,
+        Arc::clone(&exit_requested),
+        !smoke_test,
+        Some(Arc::new(move || {
+            let _ = wake_proxy.send_event(());
+        })),
+    ));
+    let settings_handler = Arc::clone(&desktop_settings);
     let window = WindowBuilder::new()
         .with_title("Atlas Commerce")
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
         .build(&event_loop)
         .map_err(|error| format!("window unavailable: {error}"))?;
 
+    #[cfg(target_os = "windows")]
+    let (shell_tx, shell_rx) = mpsc::channel::<ShellEvent>();
+    #[cfg(target_os = "windows")]
+    let shell_tx_for_protocol = shell_tx.clone();
+    #[cfg(target_os = "windows")]
+    let native_shell = {
+        let initial_model = ShellModel::new(ShellStatus {
+            path: initial_path.clone(),
+            theme: "light".to_owned(),
+            name: _initial_name.clone(),
+            role: _initial_role.clone(),
+            authenticated: _initial_authenticated,
+            prefs: Default::default(),
+        });
+        let initial_size = window.inner_size();
+        NativeShell::create(
+            window.hwnd(),
+            initial_model,
+            initial_size.width as i32,
+            initial_size.height as i32,
+            window.scale_factor(),
+            shell_tx,
+            loop_proxy.clone(),
+        )
+        .map_err(|error| format!("native shell unavailable: {error}"))?
+    };
+    #[cfg(target_os = "windows")]
+    let protocol_wake = loop_proxy.clone();
+    #[cfg(target_os = "windows")]
+    if smoke_test {
+        eprintln!(
+            "native shell created: visible={} tabs={}",
+            native_shell.visible(),
+            native_shell.tab_count()
+        );
+    }
+
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
-    let base_script = format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}");
+    // The native toolbar is a Windows Win32 shell. macOS keeps the web
+    // document's own floating top bar as its fallback, so only Windows opts
+    // into the `atlas-native-shell` layout mode.
+    let base_script = if cfg!(target_os = "windows") {
+        format!(
+            "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
+        )
+    } else {
+        format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}")
+    };
     let script = match (smoke_test, extra_smoke_script) {
         (_, Some(extra)) => format!("{base_script}\n{extra}"),
         (true, None) => format!("{base_script}\n{SMOKE_SCRIPT}"),
@@ -532,6 +991,62 @@ pub fn run_with_bridge(
                 });
                 return;
             }
+            if request.uri().path() == SHELL_STATE_PATH {
+                if *request.method() != Method::POST {
+                    responder.respond(json_error(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        br#"{"error":"method_not_allowed"}"#,
+                    ));
+                    return;
+                }
+                if request.body().len() > 8 * 1024 {
+                    responder.respond(json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        br#"{"error":"request_too_large"}"#,
+                    ));
+                    return;
+                }
+                #[cfg(target_os = "windows")]
+                if let Ok(status) = serde_json::from_slice::<ShellStatus>(request.body()) {
+                    let _ = shell_tx_for_protocol.send(ShellEvent::Status(status));
+                    let _ = protocol_wake.send_event(());
+                }
+                responder.respond(response_json(b"{}".to_vec()));
+                return;
+            }
+            if request.uri().path() == DESKTOP_SETTINGS_PATH {
+                if *request.method() != Method::POST {
+                    responder.respond(json_error(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        br#"{"error":"method_not_allowed"}"#,
+                    ));
+                    return;
+                }
+                let command = match serde_json::from_slice::<DesktopSettingsCommand>(request.body())
+                {
+                    Ok(command) => command,
+                    Err(_) => {
+                        responder.respond(json_error(
+                            StatusCode::BAD_REQUEST,
+                            br#"{"error":"invalid_settings_command"}"#,
+                        ));
+                        return;
+                    }
+                };
+                let reply = settings_handler.execute(command);
+                let bytes = match serde_json::to_vec(&reply) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        responder.respond(json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            br#"{"error":"settings_reply_unavailable"}"#,
+                        ));
+                        return;
+                    }
+                };
+                responder.respond(response_json(bytes));
+                return;
+            }
             if request.uri().path().starts_with("/api/") {
                 if request.body().len() > atlas_api::proxy::MAX_PROXY_REQUEST_BYTES {
                     responder.respond(json_error(
@@ -583,15 +1098,17 @@ pub fn run_with_bridge(
             let path = request.uri().path().to_owned();
             responder.respond(asset_response(&asset_bundle, &path, &csp_server_url));
         })
-        .with_url(if smoke_test && extra_smoke_script.is_some() {
-            "atlas://localhost/login"
+        .with_url(&if smoke_test && extra_smoke_script.is_some() {
+            "atlas://localhost/login".to_owned()
         } else {
-            "atlas://localhost/"
+            format!("atlas://localhost{initial_path}")
         });
     #[cfg(target_os = "windows")]
     {
         use wry::WebViewBuilderExtWindows;
-        builder = builder.with_https_scheme(true);
+        builder = builder
+            .with_https_scheme(true)
+            .with_bounds(webview_bounds(&window, native_shell.visible()));
     }
     if smoke_test {
         builder = builder.with_on_page_load_handler(move |event, url| {
@@ -613,25 +1130,68 @@ pub fn run_with_bridge(
             }
         });
     }
-    let _webview = builder
-        .build(&window)
+    let webview = builder
+        .build_as_child(&window)
         .map_err(|error| format!("webview unavailable: {error}"))?;
+    #[cfg(not(target_os = "windows"))]
+    let _webview_keepalive = &webview;
 
     let smoke_ok_for_loop = Arc::clone(&smoke_ok);
+    let exit_requested_for_loop = Arc::clone(&exit_requested);
     event_loop.run_return(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        if exit_requested_for_loop.load(Ordering::SeqCst) {
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
         if smoke_test
             && (smoke_ok_for_loop.load(Ordering::SeqCst) || smoke_failed.load(Ordering::SeqCst))
         {
             *control_flow = ControlFlow::Exit;
             return;
         }
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            *control_flow = ControlFlow::Exit;
+        #[cfg(target_os = "windows")]
+        while let Ok(shell_event) = shell_rx.try_recv() {
+            match shell_event {
+                ShellEvent::Status(status) => {
+                    let was_visible = native_shell.visible();
+                    native_shell.update_status(status.clone());
+                    if smoke_test
+                        && (was_visible != native_shell.visible() || status.path == "/dashboard")
+                    {
+                        eprintln!(
+                            "native shell: visible={} tabs={} path={}",
+                            native_shell.visible(),
+                            native_shell.tab_count(),
+                            status.path
+                        );
+                    }
+                    sync_webview_layout(&webview, &native_shell, &window);
+                    if should_route_to_dashboard(&status) {
+                        navigate_webview(&webview, "/dashboard");
+                    }
+                }
+                ShellEvent::Action(action) => {
+                    handle_native_action(action, &webview, &native_shell);
+                    sync_webview_layout(&webview, &native_shell, &window);
+                }
+            }
+        }
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                #[cfg(target_os = "windows")]
+                sync_webview_layout(&webview, &native_shell, &window);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
         }
     });
     if smoke_test && !smoke_ok.load(Ordering::SeqCst) {
@@ -655,6 +1215,48 @@ mod tests {
         assert!(!BRIDGE_INIT_SCRIPT.contains("sessionStorage"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("indexedDB"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("console."));
+    }
+
+    #[test]
+    fn desktop_chrome_exposes_tabs_and_settings_without_writing_storage() {
+        let native = include_str!("native_shell.rs");
+        assert!(native.contains("CreateWindowExW"));
+        assert!(native.contains("DrawTextW"));
+        assert!(native.contains("AtlasNativeShellMenu"));
+        assert!(native.contains("unsafe extern \"system\" fn menu_window_proc"));
+        assert!(!native.contains("TrackPopupMenu"));
+        assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-state"));
+        assert!(!SHELL_STATE_SCRIPT.contains("createElement"));
+        assert!(!SHELL_STATE_SCRIPT.contains("appendChild"));
+        assert!(!SHELL_STATE_SCRIPT.contains("innerHTML"));
+        assert!(!SHELL_STATE_SCRIPT.contains("setItem"));
+        assert!(!SHELL_STATE_SCRIPT.contains("atlas-desktop-tabs"));
+        assert!(!BRIDGE_INIT_SCRIPT.contains("atlas-desktop-tabs"));
+    }
+
+    #[test]
+    fn startup_never_uses_the_public_landing_as_its_destination() {
+        assert_eq!(startup_path(true), "/dashboard");
+        assert_eq!(startup_path(false), "/login");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn authenticated_landing_markers_are_redirected_to_the_dashboard() {
+        let status = |path: &str, authenticated: bool| ShellStatus {
+            path: path.to_owned(),
+            theme: "dark".to_owned(),
+            name: "Owner".to_owned(),
+            role: "owner".to_owned(),
+            authenticated,
+            prefs: Default::default(),
+        };
+        for path in ["/", "", "/welcome", "/home", "/landing", "/?promo=android"] {
+            assert!(should_route_to_dashboard(&status(path, true)), "{path}");
+            assert!(!should_route_to_dashboard(&status(path, false)), "{path}");
+        }
+        assert!(!should_route_to_dashboard(&status("/dashboard", true)));
+        assert!(!should_route_to_dashboard(&status("/login", true)));
     }
 
     #[test]
@@ -690,5 +1292,73 @@ mod tests {
             None,
         );
         assert!(asset.headers().get("Content-Security-Policy").is_none());
+    }
+
+    #[test]
+    fn api_proxy_helpers_forward_errors_and_guard_binary_json_wrapper() {
+        use std::collections::BTreeMap;
+
+        let headers = BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]);
+        let wrapped = api_proxy_json_response(ApiProxyReply {
+            status: 409,
+            headers: headers.clone(),
+            body: br#"{"success":false,"code":"STALE_REVISION"}"#.to_vec(),
+        });
+        assert_eq!(wrapped.status(), StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_slice(wrapped.body()).unwrap();
+        assert_eq!(value["status"], 409);
+        assert_eq!(value["body"]["code"], "STALE_REVISION");
+
+        let binary_bytes = vec![0_u8, 1, 2, 0x80, 0xff, 0];
+        let direct = api_proxy_http_response(ApiProxyReply {
+            status: 418,
+            headers: BTreeMap::from([(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )]),
+            body: binary_bytes.clone(),
+        });
+        assert_eq!(direct.status(), StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            direct.headers().get("content-type").unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(direct.body().as_ref(), binary_bytes.as_slice());
+
+        let guarded = api_proxy_json_response(ApiProxyReply {
+            status: 200,
+            headers: BTreeMap::from([(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )]),
+            body: binary_bytes,
+        });
+        let value: serde_json::Value = serde_json::from_slice(guarded.body()).unwrap();
+        assert_eq!(value["status"], 415);
+        assert_eq!(value["body"]["code"], "desktop_binary_unsupported");
+        assert_eq!(
+            value["headers"]["content-type"],
+            "application/json; charset=utf-8"
+        );
+
+        let empty = api_proxy_json_response(ApiProxyReply {
+            status: 204,
+            headers: BTreeMap::from([(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )]),
+            body: Vec::new(),
+        });
+        let value: serde_json::Value = serde_json::from_slice(empty.body()).unwrap();
+        assert_eq!(value["status"], 204);
+        assert_eq!(value["body"], "");
+
+        let text = api_proxy_json_response(ApiProxyReply {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+            body: b"plain text".to_vec(),
+        });
+        let value: serde_json::Value = serde_json::from_slice(text.body()).unwrap();
+        assert_eq!(value["body"], "plain text");
     }
 }

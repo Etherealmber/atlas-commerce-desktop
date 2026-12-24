@@ -3,6 +3,8 @@
 //! The WebView keeps no bearer token. It calls this transparent request path
 //! with a non-secret desktop marker or no authorization header; Rust injects
 //! the vault-backed session and only returns the upstream response body.
+//! Responses are buffered within the limit below; an event stream is refused
+//! explicitly instead of waiting indefinitely.
 
 use crate::{ApiClient, ApiError};
 
@@ -52,6 +54,22 @@ fn rejected(message: &'static str) -> ApiError {
     ApiError::transport(message)
 }
 
+fn streaming_unsupported_response() -> ProxyResponse {
+    let body = serde_json::json!({
+        "success": false,
+        "code": "desktop_streaming_unsupported",
+        "error": "Les réponses en flux ne sont pas prises en charge par le proxy bureau."
+    });
+    ProxyResponse {
+        status: 501,
+        headers: vec![(
+            "content-type".to_owned(),
+            "application/json; charset=utf-8".to_owned(),
+        )],
+        body: serde_json::to_vec(&body).unwrap_or_default(),
+    }
+}
+
 fn valid_api_path(path: &str) -> bool {
     if path.len() > MAX_PROXY_PATH_BYTES
         || path.contains('\\')
@@ -78,6 +96,15 @@ impl ApiClient {
     pub async fn proxy_request(
         &self,
         request: ProxyRequest<'_>,
+    ) -> Result<ProxyResponse, ApiError> {
+        self.proxy_request_with_limit(request, MAX_PROXY_RESPONSE_BYTES)
+            .await
+    }
+
+    async fn proxy_request_with_limit(
+        &self,
+        request: ProxyRequest<'_>,
+        max_response_bytes: usize,
     ) -> Result<ProxyResponse, ApiError> {
         let method = match request.method.to_ascii_uppercase().as_str() {
             "GET" => reqwest::Method::GET,
@@ -113,9 +140,26 @@ impl ApiClient {
             .send()
             .await
             .map_err(|_| rejected("proxy transport failed"))?;
+        let media_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+        if media_type.as_deref() == Some("text/event-stream") {
+            // Wry's custom-scheme response is one buffered body. Never wait
+            // forever on an unending stream or silently corrupt it.
+            return Ok(streaming_unsupported_response());
+        }
         if response
             .content_length()
-            .is_some_and(|length| length > MAX_PROXY_RESPONSE_BYTES as u64)
+            .is_some_and(|length| length > max_response_bytes as u64)
         {
             return Err(rejected("proxy response body is too large"));
         }
@@ -135,7 +179,7 @@ impl ApiClient {
             .await
             .map_err(|_| rejected("proxy response body failed"))?
             .to_vec();
-        if body.len() > MAX_PROXY_RESPONSE_BYTES {
+        if body.len() > max_response_bytes {
             return Err(rejected("proxy response body is too large"));
         }
         Ok(ProxyResponse {
@@ -149,6 +193,55 @@ impl ApiClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn serve_once(
+        status: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_owned();
+        let content_type = content_type.to_owned();
+        let job = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0_usize;
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+                if header_end.is_none()
+                    && let Some(position) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                {
+                    header_end = Some(position + 4);
+                    let headers = String::from_utf8_lossy(&bytes[..position]).to_ascii_lowercase();
+                    for line in headers.lines() {
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if header_end.is_some_and(|end| bytes.len() >= end + content_length) {
+                    break;
+                }
+            }
+            let headers = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(headers.as_bytes());
+            let _ = socket.write_all(&body);
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        (format!("http://{address}"), job)
+    }
 
     #[test]
     fn proxy_paths_are_strictly_scoped_to_api_and_not_absolute_urls() {
@@ -172,5 +265,127 @@ mod tests {
         ] {
             assert!(!valid_api_path(path), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_injects_its_own_token_and_forwards_error_status_and_binary_bytes() {
+        let token = format!("proxy-test-token-{}", std::process::id());
+        let (url, server) = serve_once(
+            "409 Conflict",
+            "application/json",
+            br#"{"success":false,"code":"STALE_REVISION","message":"retry"}"#.to_vec(),
+        );
+        let client = ApiClient::new(&url, "proxy-fingerprint", "atlas-proxy-test").unwrap();
+        client.set_token(Some(token.clone()));
+        let request = ProxyRequest {
+            method: "PUT",
+            path: "/api/products/7?source=desktop",
+            headers: &[
+                ("content-type".to_owned(), "application/json".to_owned()),
+                (
+                    "authorization".to_owned(),
+                    "Bearer desktop-session-managed-by-rust".to_owned(),
+                ),
+            ],
+            body: Some(br#"{"name":"test"}"#),
+        };
+        let response = client.proxy_request(request).await.unwrap();
+        assert_eq!(response.status, 409);
+        assert_eq!(
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "content-type")
+                .map(|(_, value)| value.as_str()),
+            Some("application/json")
+        );
+        assert!(String::from_utf8_lossy(&response.body).contains("STALE_REVISION"));
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("put /api/products/7?source=desktop "));
+        assert!(request.contains(&format!(
+            "authorization: bearer {}",
+            token.to_ascii_lowercase()
+        )));
+        assert!(!request.contains("desktop-session-managed-by-rust"));
+        assert!(request.contains("content-type: application/json"));
+        assert!(request.contains(r#"{"name":"test"}"#));
+
+        let binary = vec![0_u8, 1, 2, 0x7f, 0x80, 0xff, 0, 42];
+        let (url, server) = serve_once("200 OK", "application/octet-stream", binary.clone());
+        let client = ApiClient::new(&url, "proxy-fingerprint", "atlas-proxy-test").unwrap();
+        let response = client
+            .proxy_request(ProxyRequest {
+                method: "GET",
+                path: "/api/files/raw",
+                headers: &[],
+                body: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, binary);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_bounds_oversized_payloads_and_guards_streaming_without_buffering() {
+        let client = ApiClient::new(
+            "http://127.0.0.1:9",
+            "proxy-fingerprint",
+            "atlas-proxy-test",
+        )
+        .unwrap();
+        let oversized = vec![b'x'; MAX_PROXY_REQUEST_BYTES + 1];
+        let rejected = match client
+            .proxy_request(ProxyRequest {
+                method: "POST",
+                path: "/api/upload",
+                headers: &[],
+                body: Some(&oversized),
+            })
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("oversized proxy request must be rejected"),
+        };
+        assert_eq!(rejected.status, 0);
+        assert!(oversized.len() > MAX_PROXY_REQUEST_BYTES);
+
+        let (url, server) = serve_once("200 OK", "application/json", b"0123456789".to_vec());
+        let client = ApiClient::new(&url, "proxy-fingerprint", "atlas-proxy-test").unwrap();
+        let too_large = client
+            .proxy_request_with_limit(
+                ProxyRequest {
+                    method: "GET",
+                    path: "/api/large",
+                    headers: &[],
+                    body: None,
+                },
+                8,
+            )
+            .await;
+        assert!(too_large.is_err());
+        server.join().unwrap();
+
+        let (url, server) = serve_once(
+            "200 OK",
+            "text/event-stream; charset=utf-8",
+            b"data: still-open\n\n".to_vec(),
+        );
+        let client = ApiClient::new(&url, "proxy-fingerprint", "atlas-proxy-test").unwrap();
+        let response = client
+            .proxy_request(ProxyRequest {
+                method: "GET",
+                path: "/api/events",
+                headers: &[],
+                body: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 501);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], "desktop_streaming_unsupported");
+        assert!(!String::from_utf8_lossy(&response.body).contains("still-open"));
+        server.join().unwrap();
     }
 }

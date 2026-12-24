@@ -61,6 +61,9 @@ pub struct Settings {
     /// Download an available update in the background, then install it on
     /// the next restart. Checks stay rate-limit aware either way.
     pub update_auto_download: bool,
+    /// Install verified updates automatically and silently after download.
+    /// Off by default because this restarts the application without asking.
+    pub update_auto_silent: bool,
     pub update_channel: UpdateChannel,
     /// First version observed after this feature was introduced, not
     /// necessarily the version that was originally installed.
@@ -96,6 +99,7 @@ impl Default for Settings {
             update_check_on_start: true,
             update_check_interval_hours: 6,
             update_auto_download: false,
+            update_auto_silent: false,
             update_channel: UpdateChannel::Stable,
             first_observed_version: None,
             update_history: Vec::new(),
@@ -172,6 +176,8 @@ mod tests {
         assert!(settings.close_to_tray);
         assert!(settings.windows_material);
         assert!(settings.sidebar_collapsed);
+        assert!(!settings.update_auto_download);
+        assert!(!settings.update_auto_silent);
     }
 
     #[test]
