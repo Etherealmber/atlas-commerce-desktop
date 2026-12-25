@@ -209,11 +209,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Match the native packages' declared glibc 2.39 baseline.
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             msvc-arch: x64
@@ -526,110 +521,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  macos:
-    name: macOS universal app
-    needs: prepare
-    runs-on: macos-latest
-    env:
-      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-      RELEASE_REPO: ${{ needs.prepare.outputs.repo }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          repository: ${{ needs.prepare.outputs.repo }}
-          # Empty without a bump (tag push / equal versions): checkout
-          # then falls back to its default ref. With a bump, pin the
-          # exact bump commit so reruns and concurrent releases stay correct.
-          ref: ${{ needs.prepare.outputs.bump_sha }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Build both architectures
-        run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
-      - name: Universal binary
-        run: |
-          mkdir -p universal
-          lipo -create \
-            target/aarch64-apple-darwin/release/atlas-commerce-desktop \
-            target/x86_64-apple-darwin/release/atlas-commerce-desktop \
-            -output universal/atlas-commerce-desktop
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: '3.4'
-      - name: Install native packaging
-        run: gem install native-packages --version 0.10.0 --no-document
-      - name: App bundle
-        run: |
-          set -euo pipefail
-          mkdir -p dist/macos-input
-          bash packaging/macos/bundle.sh universal/atlas-commerce-desktop \
-            "dist/macos-input/Atlas Commerce Desktop.app" "$RELEASE_VERSION"
-          cp README.md LICENSE dist/macos-input/
-      - name: Package, sign and notarize macOS app
-        # Credentials exist only in this step's environment: without them the
-        # bundle is ad-hoc signed, which arm64 still requires to run.
-        env:
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: |
-          set -euo pipefail
-          native-packages build \
-            --version "$RELEASE_VERSION" --target macos-universal --defer-recipes \
-            --output "$RUNNER_TEMP/macos-packages"
-          cp "$RUNNER_TEMP/macos-packages/packages/macos-universal/dmg/"*.dmg dist/
-      - name: Job summary
-        if: always()
-        run: |
-          {
-            echo "## macOS universal (aarch64 + x86_64)"
-            echo
-            echo "Tag \`$RELEASE_TAG\` — version \`$RELEASE_VERSION\`"
-            echo
-            echo "### Binaire universel"
-            echo '```'
-            file universal/atlas-commerce-desktop 2>/dev/null || true
-            lipo -info universal/atlas-commerce-desktop 2>/dev/null || true
-            echo '```'
-            echo "### Artefacts produits (\`dist/\`)"
-            echo '```'
-            ls -lh dist 2>/dev/null || echo "(dist absent)"
-            echo '```'
-            echo "### Empreintes SHA-256"
-            echo '```'
-            (cd dist && sha256sum * 2>/dev/null) || echo "(non disponible)"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Announce result
-        if: always()
-        run: |
-          dmg=$(find dist -maxdepth 1 -name '*.dmg' 2>/dev/null | wc -l | tr -d ' ')
-          if [ "$dmg" = 0 ]; then
-            echo "::error title=macos-universal::Aucun DMG produit pour $RELEASE_TAG — voir le résumé du job."
-            exit 1
-          fi
-          echo "::notice title=macos-universal::DMG universel (aarch64 + x86_64) construit pour $RELEASE_TAG."
-      - uses: actions/upload-artifact@v7
-        with:
-          name: macos-universal
-          path: dist/*.dmg
-          if-no-files-found: error
-          retention-days: 30
-
   publish:
     name: GitHub release
-    needs: [prepare, build, macos, windows-installer]
+    needs: [prepare, build, windows-installer]
     if: >-
       !cancelled()
       && needs.build.result == 'success'
-      && needs.macos.result == 'success'
       && needs.windows-installer.result == 'success'
       && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04

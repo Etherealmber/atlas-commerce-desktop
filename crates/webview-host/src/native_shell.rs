@@ -44,6 +44,8 @@ use windows::core::{PCWSTR, w};
 
 pub const TOOLBAR_HEIGHT_LOGICAL: f64 = 40.0;
 pub const TOOLBAR_CLASS: &str = "AtlasNativeShellTabs";
+pub const SIDEBAR_WIDTH_LOGICAL: f64 = 56.0;
+const HIT_SIDEBAR_BASE: u32 = 6000;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const GWLP_USERDATA_INDEX: windows::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX =
     windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
@@ -243,6 +245,8 @@ pub struct ShellStatus {
     #[serde(default)]
     pub lang: String,
     #[serde(default)]
+    pub nav: Vec<ShellNavItem>,
+    #[serde(default)]
     pub authenticated: bool,
     #[serde(default)]
     pub prefs: ShellPreferences,
@@ -257,6 +261,7 @@ impl Default for ShellStatus {
             role: String::new(),
             username: String::new(),
             lang: "fr".to_owned(),
+            nav: Vec::new(),
             authenticated: false,
             prefs: ShellPreferences::default(),
         }
@@ -277,6 +282,14 @@ pub struct ShellNotification {
     pub href: Option<String>,
     pub glyph: &'static str,
     pub tone: NotificationTone,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShellNavItem {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -686,6 +699,8 @@ struct UiLayout {
     focused: Option<u32>,
     has_focus: bool,
     drag: Option<TabDrag>,
+    sidebar_hits: Vec<HitRegion>,
+    sidebar_hovered: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -713,6 +728,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// destruction; the Tao parent remains the owner of the top-level window.
 pub struct NativeShell {
     hwnd: HWND,
+    sidebar_hwnd: HWND,
     context: Rc<ToolbarContext>,
 }
 
@@ -738,6 +754,8 @@ impl NativeShell {
                 focused: None,
                 has_focus: false,
                 drag: None,
+                sidebar_hits: Vec::new(),
+                sidebar_hovered: None,
             }),
             events,
             wake,
@@ -770,11 +788,51 @@ impl NativeShell {
             )
             .map_err(|error| format!("native toolbar unavailable: {error}"))?
         };
-        Ok(Self { hwnd, context })
+        register_sidebar_class(hinstance)?;
+        let show_sidebar = {
+            let model = lock(&context.model);
+            model.visible && !model.minimal
+        };
+        let sidebar_style = WS_CHILD
+            | WS_CLIPSIBLINGS
+            | if show_sidebar {
+                WS_VISIBLE
+            } else {
+                WINDOW_STYLE(0)
+            };
+        let sidebar_width = px(SIDEBAR_WIDTH_LOGICAL, scale.max(0.5));
+        let sidebar_height = (height_px - toolbar_height).max(1);
+        let sidebar_hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("AtlasNativeSidebar"),
+                w!("Atlas Native Sidebar"),
+                sidebar_style,
+                0,
+                toolbar_height,
+                sidebar_width,
+                sidebar_height,
+                Some(HWND(parent as *mut c_void)),
+                None,
+                Some(hinstance),
+                Some(raw),
+            )
+            .map_err(|error| format!("native sidebar unavailable: {error}"))?
+        };
+        Ok(Self {
+            hwnd,
+            sidebar_hwnd,
+            context,
+        })
     }
 
     pub fn visible(&self) -> bool {
         lock(&self.context.model).visible
+    }
+
+    pub fn show_sidebar(&self) -> bool {
+        let model = lock(&self.context.model);
+        model.visible && !model.minimal
     }
 
     pub fn theme(&self) -> ShellTheme {
@@ -829,6 +887,7 @@ impl NativeShell {
     fn invalidate(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
+            let _ = InvalidateRect(Some(self.sidebar_hwnd), None, true);
         }
     }
 
@@ -954,12 +1013,15 @@ impl NativeShell {
     pub fn update_status(&self, status: ShellStatus) -> bool {
         let mut model = lock(&self.context.model);
         let was_visible = model.visible;
+        let was_sidebar = model.visible && !model.minimal;
         model.apply_status(status);
         let visible = model.visible;
-        let changed = was_visible != visible;
+        let sidebar = model.visible && !model.minimal;
+        let changed = was_visible != visible || was_sidebar != sidebar;
         drop(model);
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+            let _ = ShowWindow(self.sidebar_hwnd, if sidebar { SW_SHOWNA } else { SW_HIDE });
         }
         self.invalidate();
         changed
@@ -984,7 +1046,17 @@ impl NativeShell {
                 toolbar_height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            let _ = SetWindowPos(
+                self.sidebar_hwnd,
+                None,
+                0,
+                toolbar_height,
+                px(SIDEBAR_WIDTH_LOGICAL, scale).max(1),
+                (height_px - toolbar_height).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             let _ = InvalidateRect(Some(self.hwnd), None, true);
+            let _ = InvalidateRect(Some(self.sidebar_hwnd), None, true);
         }
     }
 
@@ -1380,14 +1452,6 @@ fn language_label(language: &str) -> &'static str {
     }
 }
 
-fn settings_entry() -> MenuEntry {
-    MenuEntry::Action {
-        id: ID_SETTINGS,
-        label: "Application de bureau".to_owned(),
-        icon: Some("\u{E713}"),
-    }
-}
-
 fn overflow_menu_entries() -> Vec<MenuEntry> {
     vec![
         MenuEntry::Action {
@@ -1406,7 +1470,6 @@ fn overflow_menu_entries() -> Vec<MenuEntry> {
             label: "Accueil (tableau de bord)".to_owned(),
             icon: Some("\u{E80F}"),
         },
-        settings_entry(),
         MenuEntry::Separator,
         MenuEntry::Action {
             id: ID_RELOAD,
@@ -1780,6 +1843,284 @@ unsafe fn show_custom_menu(
         let _ = SetFocus(Some(owner));
         (*menu_ptr).result
     }
+}
+
+fn nav_glyph(path: &str) -> &'static str {
+    let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    match path {
+        "" | "/" | "/dashboard" => "\u{E80F}",
+        "/products" | "/stock" | "/inventory" | "/inventory-ops" => "\u{E7B8}",
+        "/invoices" | "/quotes" | "/receipts" | "/reimbursements" | "/bills" | "/reports"
+        | "/balance" | "/cash-shifts" => "\u{E8A5}",
+        "/clients" => "\u{E77B}",
+        "/vendors" | "/suppliers" | "/employees" | "/payroll" => "\u{E716}",
+        "/attendance" => "\u{E823}",
+        "/sales" | "/quick-sale" | "/orders" => "\u{E7BF}",
+        "/settings" => "\u{E713}",
+        _ => "\u{E8A5}",
+    }
+}
+
+fn nav_path_active(current: &str, item: &str) -> bool {
+    let current = current
+        .split('?')
+        .next()
+        .unwrap_or(current)
+        .trim_end_matches('/');
+    let item = item.split('?').next().unwrap_or(item).trim_end_matches('/');
+    if item.is_empty() || item == "/dashboard" {
+        current.is_empty() || current == "/" || current == "/dashboard"
+    } else {
+        current == item || current.starts_with(&format!("{item}/"))
+    }
+}
+
+fn default_nav_items() -> Vec<ShellNavItem> {
+    [
+        ("/dashboard", "Tableau de bord"),
+        ("/products", "Produits"),
+        ("/invoices", "Factures"),
+        ("/clients", "Clients"),
+        ("/quotes", "Devis"),
+        ("/sales", "Ventes"),
+        ("/employees", "Employés"),
+        ("/attendance", "Présence"),
+        ("/reports", "Rapports"),
+        ("/settings", "Paramètres"),
+    ]
+    .into_iter()
+    .map(|(path, label)| ShellNavItem {
+        path: path.to_owned(),
+        label: label.to_owned(),
+    })
+    .collect()
+}
+
+fn sidebar_hit_test(context: &ToolbarContext, x: i32, y: i32) -> Option<HitRegion> {
+    lock(&context.ui)
+        .sidebar_hits
+        .iter()
+        .rev()
+        .find(|hit| {
+            x >= hit.rect.left && x < hit.rect.right && y >= hit.rect.top && y < hit.rect.bottom
+        })
+        .cloned()
+}
+
+unsafe fn paint_sidebar(hwnd: HWND, context: &ToolbarContext) {
+    unsafe {
+        let mut paint_struct = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut paint_struct);
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err() || client.right <= 0 || client.bottom <= 0 {
+            let _ = EndPaint(hwnd, &paint_struct);
+            return;
+        }
+        let width = client.right;
+        let height = client.bottom;
+        let (theme, current, nav) = {
+            let model = lock(&context.model);
+            (
+                model.theme,
+                model.status.path.clone(),
+                model.status.nav.clone(),
+            )
+        };
+        let nav = if nav.is_empty() {
+            default_nav_items()
+        } else {
+            nav
+        };
+        let (scale, hovered) = {
+            let ui = lock(&context.ui);
+            (ui.scale, ui.sidebar_hovered)
+        };
+        let palette = theme.palette();
+        let fonts = Fonts::new(scale);
+        let memory = CreateCompatibleDC(Some(hdc));
+        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+        let old_bitmap = SelectObject(memory, HGDIOBJ(bitmap.0));
+        fill(memory, 0, 0, width, height, palette.paper);
+        fill(
+            memory,
+            (width - px(1.0, scale).max(1)).max(0),
+            0,
+            width,
+            height,
+            palette.line,
+        );
+        let button = px(40.0, scale);
+        let gap = px(2.0, scale);
+        let left = ((width - button) / 2).max(0);
+        let mut top = px(8.0, scale);
+        let mut hits = Vec::new();
+        for (index, item) in nav.iter().enumerate() {
+            if top + button > height - px(4.0, scale) {
+                break;
+            }
+            let id = HIT_SIDEBAR_BASE + index as u32;
+            let rect = RECT {
+                left,
+                top,
+                right: left + button,
+                bottom: top + button,
+            };
+            let active = nav_path_active(&current, &item.path);
+            let hot = hovered == Some(id);
+            if active {
+                rounded_fill(memory, &rect, px(10.0, scale), palette.hover);
+                rounded_stroke(
+                    memory,
+                    &rect,
+                    px(10.0, scale),
+                    palette.line,
+                    px(1.0, scale).max(1),
+                );
+                fill(
+                    memory,
+                    px(2.0, scale),
+                    rect.top + px(9.0, scale),
+                    px(4.0, scale).max(px(2.0, scale) + 1),
+                    rect.bottom - px(9.0, scale),
+                    palette.brand,
+                );
+            } else if hot {
+                rounded_fill(memory, &rect, px(10.0, scale), palette.hover);
+            }
+            text(
+                memory,
+                nav_glyph(&item.path),
+                &rect,
+                fonts.icons,
+                if active {
+                    palette.brand
+                } else if hot {
+                    palette.ink
+                } else {
+                    palette.muted
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            hits.push(HitRegion {
+                id,
+                rect,
+                action: ShellAction::Navigate(if item.path == "/settings" {
+                    SETTINGS_ROUTE.to_owned()
+                } else {
+                    item.path.clone()
+                }),
+            });
+            top += button + gap;
+        }
+        fonts.delete();
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY);
+        let _ = SelectObject(memory, old_bitmap);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(memory);
+        let _ = EndPaint(hwnd, &paint_struct);
+        lock(&context.ui).sidebar_hits = hits;
+    }
+}
+
+unsafe extern "system" fn sidebar_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX, create.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX) as *const ToolbarContext;
+        if raw.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let context = &*raw;
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                paint_sidebar(hwnd, context);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = mouse_position(lparam);
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut track);
+                let hovered = sidebar_hit_test(context, x, y).map(|hit| hit.id);
+                let changed = {
+                    let mut ui = lock(&context.ui);
+                    let changed = ui.sidebar_hovered != hovered;
+                    ui.sidebar_hovered = hovered;
+                    changed
+                };
+                if changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE_MSG => {
+                let changed = {
+                    let mut ui = lock(&context.ui);
+                    let changed = ui.sidebar_hovered.is_some();
+                    ui.sidebar_hovered = None;
+                    changed
+                };
+                if changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = mouse_position(lparam);
+                if let Some(hit) = sidebar_hit_test(context, x, y) {
+                    let _ = context.events.send(ShellEvent::Action(hit.action));
+                    let _ = context.wake.send_event(());
+                }
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX, 0);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+fn register_sidebar_class(hinstance: HINSTANCE) -> Result<(), String> {
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    let result = REGISTERED.get_or_init(|| {
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(sidebar_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: Default::default(),
+            hCursor: cursor,
+            hbrBackground: HBRUSH::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: w!("AtlasNativeSidebar"),
+            hIconSm: Default::default(),
+        };
+        let atom = unsafe { RegisterClassExW(&class) };
+        if atom == 0 {
+            Err("native sidebar window class registration failed".to_owned())
+        } else {
+            Ok(())
+        }
+    });
+    result.clone()
 }
 
 fn register_menu_class(hinstance: HINSTANCE) -> Result<(), String> {
@@ -3832,6 +4173,7 @@ mod tests {
             role: "owner".to_owned(),
             username: "owner.demo".to_owned(),
             lang: "fr".to_owned(),
+            nav: Vec::new(),
             authenticated,
             prefs: ShellPreferences::default(),
         }
@@ -3913,7 +4255,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_menu_matches_web_account_options_and_overflow_owns_settings() {
+    fn profile_menu_matches_web_account_options_and_sidebar_owns_settings() {
         let profile = profile_menu_entries(&status("/dashboard", true));
         assert!(matches!(
             profile.first(),
@@ -3963,20 +4305,30 @@ mod tests {
         )));
 
         let overflow = overflow_menu_entries();
-        let settings: Vec<_> = overflow
-            .iter()
-            .filter_map(|entry| match entry {
-                MenuEntry::Action { id, label, .. } if *id == ID_SETTINGS => {
-                    Some((*id, label.as_str()))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(settings, vec![(ID_SETTINGS, "Application de bureau")]);
+        assert!(!overflow.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_SETTINGS,
+                ..
+            }
+        )));
         assert_eq!(
             menu_result(ID_SETTINGS),
             Some(ShellMenuResult::Navigate(SETTINGS_ROUTE.to_owned()))
         );
+    }
+
+    #[test]
+    fn native_sidebar_route_metadata_matches_web_navigation() {
+        let items = default_nav_items();
+        assert!(items.iter().any(|item| item.path == "/dashboard"));
+        assert!(items.iter().any(|item| item.path == "/settings"));
+        assert_eq!(nav_glyph("/dashboard"), "\u{E80F}");
+        assert_eq!(nav_glyph("/products"), "\u{E7B8}");
+        assert_eq!(nav_glyph("/settings"), "\u{E713}");
+        assert!(nav_path_active("/products/42", "/products"));
+        assert!(nav_path_active("/settings?tab=desktop", "/settings"));
+        assert!(!nav_path_active("/dashboard", "/products"));
     }
 
     #[test]
