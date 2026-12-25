@@ -169,6 +169,7 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 /// Non-secret route/theme/profile reporter for the native Rust chrome. It never
 /// creates DOM and never reads or writes a session credential.
 const SHELL_STATE_SCRIPT: &str = include_str!("shell_state.js");
+const AVATAR_SCRIPT: &str = include_str!("avatar_bridge.js");
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
 /// trip. The title is the only signal read by Rust; no credential is involved.
@@ -498,6 +499,8 @@ fn asset_response(
 pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const DESKTOP_SETTINGS_PATH: &str = "/__atlas/settings";
 const SHELL_STATE_PATH: &str = "/__atlas/shell-state";
+const SHELL_SHORTCUT_PATH: &str = "/__atlas/shell-shortcut";
+const SHELL_AVATAR_PATH: &str = "/__atlas/shell-avatar";
 
 fn startup_path(authenticated: bool) -> &'static str {
     if authenticated {
@@ -759,6 +762,21 @@ fn handle_native_action(
                 navigate_webview(webview, &path);
             }
         }
+        ShellAction::CloseActiveTab => {
+            if let Some(path) = shell.close_active_tab() {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellAction::SelectNextTab => {
+            if let Some(path) = shell.cycle_tab(1) {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellAction::SelectPreviousTab => {
+            if let Some(path) = shell.cycle_tab(-1) {
+                navigate_webview(webview, &path);
+            }
+        }
         ShellAction::Navigate(path) => navigate_webview(webview, &path),
         ShellAction::Reload => reload_webview(webview),
         ShellAction::MinimizeWindow => {
@@ -780,6 +798,23 @@ fn handle_native_action(
             let _ = webview.evaluate_script("window.history.forward();");
         }
         ShellAction::ToggleTheme => toggle_webview_theme(webview),
+        ShellAction::Search => {
+            let _ =
+                webview.evaluate_script("window.dispatchEvent(new Event('atlas-search-open'));");
+        }
+        ShellAction::Notifications => {
+            let _ = webview.evaluate_script(
+                r#"(() => {
+  const dock = document.querySelector('.ac-desktop-dock');
+  const visible = dock && getComputedStyle(dock).display !== 'none' && getComputedStyle(dock).visibility !== 'hidden';
+  if (visible) {
+    document.querySelector('.ac-desktop-dock .ac-topbar-bell')?.click();
+    return;
+  }
+  window.dispatchEvent(new Event('atlas-native-open-notifications'));
+})();"#,
+            );
+        }
         ShellAction::OpenOverflow => {
             if let Some(result) = shell.open_overflow_menu() {
                 handle_native_menu(result, webview, shell);
@@ -970,7 +1005,7 @@ pub fn run_with_bridge(
 }})();"#
         );
         format!(
-            "window.__atlasDesktopHost = {{ nativeShell: true }};\n{bootstrap_script}\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
+            "window.__atlasDesktopHost = {{ nativeShell: true }};\n{bootstrap_script}\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}\n{AVATAR_SCRIPT}"
         )
     } else {
         format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}")
@@ -997,7 +1032,10 @@ pub fn run_with_bridge(
     let builder =
         WebViewBuilder::new_with_web_context(&mut context).with_initialization_script(script);
     #[cfg(target_os = "windows")]
-    let builder = builder.with_additional_browser_args(GPU_BROWSER_ARGS);
+    let builder = builder
+        .with_additional_browser_args(GPU_BROWSER_ARGS)
+        .with_browser_accelerator_keys(false)
+        .with_default_context_menus(false);
     let mut builder = builder
         .with_asynchronous_custom_protocol("atlas".into(), move |_id, request, responder| {
             if smoke_test {
@@ -1081,6 +1119,70 @@ pub fn run_with_bridge(
                 api_proxy.dispatch(call, move |reply| {
                     responder.respond(api_proxy_json_response(reply));
                 });
+                return;
+            }
+            if request.uri().path() == SHELL_AVATAR_PATH {
+                #[cfg(target_os = "windows")]
+                match *request.method() {
+                    Method::POST if request.body().len() <= 512 * 1024 => {
+                        let _ =
+                            shell_tx_for_protocol.send(ShellEvent::Avatar(request.body().to_vec()));
+                        let _ = protocol_wake.send_event(());
+                    }
+                    Method::DELETE => {
+                        let _ = shell_tx_for_protocol.send(ShellEvent::Avatar(Vec::new()));
+                        let _ = protocol_wake.send_event(());
+                    }
+                    _ => {}
+                }
+                responder.respond(response_json(b"{}".to_vec()));
+                return;
+            }
+            if request.uri().path() == SHELL_SHORTCUT_PATH {
+                if *request.method() != Method::POST {
+                    responder.respond(json_error(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        br#"{"error":"method_not_allowed"}"#,
+                    ));
+                    return;
+                }
+                if request.body().len() > 512 {
+                    responder.respond(json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        br#"{"error":"request_too_large"}"#,
+                    ));
+                    return;
+                }
+                let action = serde_json::from_slice::<String>(request.body()).unwrap_or_default();
+                #[cfg(target_os = "windows")]
+                let shell_action = match action.as_str() {
+                    "search" => Some(ShellAction::Search),
+                    "notifications" => Some(ShellAction::Notifications),
+                    "reload" => Some(ShellAction::Reload),
+                    "new_tab" => Some(ShellAction::NewTab),
+                    "close_tab" => Some(ShellAction::CloseActiveTab),
+                    "next_tab" => Some(ShellAction::SelectNextTab),
+                    "prev_tab" => Some(ShellAction::SelectPreviousTab),
+                    "back" => Some(ShellAction::Back),
+                    "forward" => Some(ShellAction::Forward),
+                    "settings" => Some(ShellAction::Navigate(
+                        crate::native_shell::SETTINGS_ROUTE.to_owned(),
+                    )),
+                    other => other.strip_prefix("tab:").and_then(|value| {
+                        let index = value.parse::<usize>().ok()?;
+                        (1..=9)
+                            .contains(&index)
+                            .then_some(ShellAction::ActivateTab(index - 1))
+                    }),
+                };
+                #[cfg(target_os = "windows")]
+                if let Some(shell_action) = shell_action {
+                    let _ = shell_tx_for_protocol.send(ShellEvent::Action(shell_action));
+                    let _ = protocol_wake.send_event(());
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = action;
+                responder.respond(response_json(b"{}".to_vec()));
                 return;
             }
             if request.uri().path() == SHELL_STATE_PATH {
@@ -1303,6 +1405,9 @@ pub fn run_with_bridge(
                         sync_webview_layout(&webview, &native_shell, &window);
                     }
                 }
+                ShellEvent::Avatar(bytes) => {
+                    native_shell.set_avatar(bytes);
+                }
             }
         }
         match event {
@@ -1371,6 +1476,12 @@ mod tests {
         assert!(!SHELL_STATE_SCRIPT.contains("setItem"));
         assert!(!SHELL_STATE_SCRIPT.contains("atlas-desktop-tabs"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("atlas-desktop-tabs"));
+        assert!(native.contains("HIT_SEARCH"));
+        assert!(native.contains("HIT_NOTIFICATIONS"));
+        assert!(native.contains("fn keyboard_shortcut"));
+        assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-shortcut"));
+        assert!(AVATAR_SCRIPT.contains("/__atlas/shell-avatar"));
+        assert!(AVATAR_SCRIPT.contains("svg.ac-topbar-avatar"));
     }
 
     #[test]

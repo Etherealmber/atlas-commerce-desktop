@@ -12,19 +12,21 @@ use serde::{Deserialize, Serialize};
 use tao::event_loop::EventLoopProxy;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen,
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HFONT,
-    HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, RoundRect, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetStretchBltMode,
-    SetTextColor, SetWindowRgn, StretchBlt, TRANSPARENT, UpdateWindow,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FillRect, GetStockObject,
+    GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC,
+    ScreenToClient, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
+    SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DLGC_WANTALLKEYS,
@@ -64,8 +66,9 @@ const ID_TAB_GROUP_BASE: u32 = 220;
 const ID_GROUP_TOGGLE: u32 = 300;
 const ID_GROUP_DISSOLVE: u32 = 301;
 const ID_GROUP_COLOR_BASE: u32 = 320;
-const SETTINGS_ROUTE: &str = "/settings?tab=desktop";
+pub(crate) const SETTINGS_ROUTE: &str = "/settings?tab=desktop";
 const MENU_WIDTH_LOGICAL: f64 = 276.0;
+const MENU_RADIUS_LOGICAL: f64 = 12.0;
 
 const HIT_TAB_BASE: u32 = 1;
 const HIT_CLOSE_BASE: u32 = 1000;
@@ -80,6 +83,8 @@ const HIT_FORWARD: u32 = 2007;
 const HIT_MINIMIZE_WINDOW: u32 = 2008;
 const HIT_MAXIMIZE_WINDOW: u32 = 2009;
 const HIT_CLOSE_WINDOW: u32 = 2010;
+const HIT_SEARCH: u32 = 2011;
+const HIT_NOTIFICATIONS: u32 = 2012;
 const HIT_GROUP_BASE: u32 = 5000;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
@@ -255,6 +260,24 @@ pub struct TabGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct BitmapImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl BitmapImage {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+        Some(Self {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellModel {
     pub status: ShellStatus,
     pub theme: ShellTheme,
@@ -262,6 +285,7 @@ pub struct ShellModel {
     pub tabs: Vec<ShellTab>,
     pub active: usize,
     pub groups: Vec<TabGroup>,
+    avatar: Option<BitmapImage>,
 }
 
 impl ShellModel {
@@ -273,6 +297,7 @@ impl ShellModel {
             tabs: Vec::new(),
             active: 0,
             groups: Vec::new(),
+            avatar: None,
         };
         model.apply_status(status);
         model
@@ -556,12 +581,18 @@ pub enum ShellAction {
     ToggleMaximizeWindow,
     CloseWindow,
     DragWindow,
+    Search,
+    Notifications,
+    CloseActiveTab,
+    SelectNextTab,
+    SelectPreviousTab,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellEvent {
     Status(ShellStatus),
     Action(ShellAction),
+    Avatar(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -691,6 +722,26 @@ impl NativeShell {
         lock(&self.context.model).tabs.len()
     }
 
+    pub fn set_avatar(&self, bytes: Vec<u8>) {
+        let next = if bytes.is_empty() {
+            None
+        } else {
+            match BitmapImage::decode(&bytes) {
+                Some(image) => Some(image),
+                None => return,
+            }
+        };
+        let changed = {
+            let mut model = lock(&self.context.model);
+            let changed = model.avatar != next;
+            model.avatar = next;
+            changed
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
     fn invalidate(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
@@ -732,6 +783,31 @@ impl NativeShell {
         };
         self.invalidate();
         path
+    }
+
+    pub fn close_active_tab(&self) -> Option<String> {
+        let index = lock(&self.context.model).active;
+        self.close_tab(index)
+    }
+
+    pub fn cycle_tab(&self, step: isize) -> Option<String> {
+        let (path, changed) = {
+            let mut model = lock(&self.context.model);
+            let count = model.tabs.len();
+            if count < 2 {
+                return None;
+            }
+            let next = (model.active as isize + step).rem_euclid(count as isize) as usize;
+            if next == model.active {
+                return None;
+            }
+            model.active = next;
+            (model.tabs[next].path.clone(), true)
+        };
+        if changed {
+            self.invalidate();
+        }
+        Some(path)
     }
 
     pub fn move_tab(&self, from: usize, drop_slot: usize) -> bool {
@@ -854,14 +930,20 @@ impl NativeShell {
     }
 
     pub fn open_profile_menu(&self) -> Option<ShellMenuResult> {
-        let status = lock(&self.context.model).status.clone();
+        let (status, avatar) = {
+            let model = lock(&self.context.model);
+            (model.status.clone(), model.avatar.clone())
+        };
+        let mut entries = profile_menu_entries(&status);
+        if let Some(MenuEntry::Header {
+            avatar: header_avatar,
+            ..
+        }) = entries.first_mut()
+        {
+            *header_avatar = avatar;
+        }
         let command = unsafe {
-            show_custom_menu(
-                self.hwnd,
-                &self.context,
-                ShellAction::OpenProfile,
-                profile_menu_entries(&status),
-            )
+            show_custom_menu(self.hwnd, &self.context, ShellAction::OpenProfile, entries)
         }?;
         menu_result(command)
     }
@@ -928,6 +1010,7 @@ impl NativeShell {
                 initials: "G".to_owned(),
                 title: group.name.clone(),
                 subtitle: "Groupe d’onglets".to_owned(),
+                avatar: None,
             },
             MenuEntry::Separator,
             MenuEntry::Action {
@@ -999,6 +1082,7 @@ enum MenuEntry {
         title: String,
         subtitle: String,
         initials: String,
+        avatar: Option<BitmapImage>,
     },
     Action {
         id: u32,
@@ -1117,6 +1201,7 @@ fn profile_menu_entries(status: &ShellStatus) -> Vec<MenuEntry> {
             initials: initials_for(&name),
             title: name,
             subtitle,
+            avatar: None,
         },
         MenuEntry::Separator,
         settings_entry(),
@@ -1323,7 +1408,7 @@ unsafe fn show_custom_menu(
             Some(raw),
         )
         .ok()?;
-        let radius = px(8.0, scale);
+        let radius = px(MENU_RADIUS_LOGICAL, scale);
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
         let _ = SetWindowRgn(hwnd, Some(region), true);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1473,7 +1558,12 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
             right: width - 1,
             bottom: height - 1,
         };
-        rounded_stroke(memory, &border, px(8.0, scale), palette.line);
+        rounded_stroke(
+            memory,
+            &border,
+            px(MENU_RADIUS_LOGICAL, scale),
+            palette.line,
+        );
         for (index, entry) in context.entries.iter().enumerate() {
             let rect = context.item_rects[index];
             match entry {
@@ -1481,6 +1571,7 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                     title,
                     subtitle,
                     initials,
+                    avatar: header_avatar,
                 } => {
                     let avatar = px(32.0, scale);
                     let avatar_rect = RECT {
@@ -1489,16 +1580,37 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                         right: rect.left + px(10.0, scale) + avatar,
                         bottom: rect.top + (rect.bottom - rect.top - avatar) / 2 + avatar,
                     };
-                    rounded_fill(memory, &avatar_rect, avatar / 2, palette.hover);
-                    rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
-                    text(
-                        memory,
-                        initials,
-                        &avatar_rect,
-                        fonts.small,
-                        palette.ink,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
+                    if let Some(avatar_image) = header_avatar {
+                        let saved = SaveDC(memory);
+                        if saved != 0 {
+                            let region = CreateRoundRectRgn(
+                                avatar_rect.left,
+                                avatar_rect.top,
+                                avatar_rect.right + 1,
+                                avatar_rect.bottom + 1,
+                                avatar,
+                                avatar,
+                            );
+                            let _ = SelectClipRgn(memory, Some(region));
+                            stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
+                            let _ = RestoreDC(memory, saved);
+                            let _ = DeleteObject(HGDIOBJ(region.0));
+                        } else {
+                            stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
+                        }
+                        rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
+                    } else {
+                        rounded_fill(memory, &avatar_rect, avatar / 2, palette.hover);
+                        rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
+                        text(
+                            memory,
+                            initials,
+                            &avatar_rect,
+                            fonts.small,
+                            palette.ink,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
                     let content_left = avatar_rect.right + px(10.0, scale);
                     let title_rect = RECT {
                         left: content_left,
@@ -1773,6 +1885,11 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_KEYDOWN => {
+                if let Some(action) = keyboard_shortcut(wparam) {
+                    let _ = context.events.send(ShellEvent::Action(action));
+                    let _ = context.wake.send_event(());
+                    return LRESULT(0);
+                }
                 let key = wparam.0 as u16;
                 let direction = if key == VK_LEFT.0 || key == VK_UP.0 {
                     -1
@@ -1931,6 +2048,48 @@ fn mouse_position(lparam: LPARAM) -> (i32, i32) {
         (lparam.0 as i16) as i32,
         (((lparam.0 as u32) >> 16) as i16) as i32,
     )
+}
+
+fn shortcut_modifier(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn keyboard_shortcut(wparam: WPARAM) -> Option<ShellAction> {
+    shortcut_action(
+        wparam.0 as u16,
+        shortcut_modifier(VK_CONTROL.0),
+        shortcut_modifier(VK_MENU.0),
+        shortcut_modifier(VK_SHIFT.0),
+    )
+}
+
+fn shortcut_action(key: u16, ctrl: bool, alt: bool, shift: bool) -> Option<ShellAction> {
+    if ctrl && !alt {
+        return match key {
+            k if k == b'K' as u16 => Some(ShellAction::Search),
+            k if k == b'R' as u16 => Some(ShellAction::Reload),
+            k if k == b'T' as u16 => Some(ShellAction::NewTab),
+            k if k == b'W' as u16 => Some(ShellAction::CloseActiveTab),
+            0xBC => Some(ShellAction::Navigate(SETTINGS_ROUTE.to_owned())),
+            k if k == VK_TAB.0 => Some(if shift {
+                ShellAction::SelectPreviousTab
+            } else {
+                ShellAction::SelectNextTab
+            }),
+            0x31..=0x39 => Some(ShellAction::ActivateTab((key - 0x31) as usize)),
+            _ => None,
+        };
+    }
+    if alt && !ctrl && key == VK_LEFT.0 {
+        return Some(ShellAction::Back);
+    }
+    if alt && !ctrl && key == VK_RIGHT.0 {
+        return Some(ShellAction::Forward);
+    }
+    if key == VK_F5.0 {
+        return Some(ShellAction::Reload);
+    }
+    None
 }
 
 fn hit_test(context: &ToolbarContext, x: i32, y: i32) -> Option<HitRegion> {
@@ -2156,58 +2315,95 @@ unsafe fn text_width(hdc: HDC, value: &str, font: HFONT) -> i32 {
     }
 }
 
-/// Atlas sunburst: eighteen radial bars and the longer right-hand marker,
-/// rendered at 4x and halftone-downsampled so the GDI edges stay smooth.
-/// It uses the active theme ink so it flips with light/dark mode.
+fn atlas_logo_image(theme: ShellTheme) -> Option<&'static BitmapImage> {
+    static LIGHT: OnceLock<Option<BitmapImage>> = OnceLock::new();
+    static DARK: OnceLock<Option<BitmapImage>> = OnceLock::new();
+    let slot = match theme {
+        ShellTheme::Light => &LIGHT,
+        ShellTheme::Dark => &DARK,
+    };
+    slot.get_or_init(|| {
+        BitmapImage::decode(match theme {
+            ShellTheme::Light => include_bytes!("../web-dist/atlas-icon-light.png"),
+            ShellTheme::Dark => include_bytes!("../web-dist/atlas-icon-dark.png"),
+        })
+    })
+    .as_ref()
+}
+
+/// Draws a decoded RGBA image into the destination rectangle, alpha-blending
+/// transparent pixels against the active shell surface.
+unsafe fn stretch_bitmap(hdc: HDC, rect: &RECT, image: &BitmapImage, background: COLORREF) {
+    unsafe {
+        if image.width == 0
+            || image.height == 0
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            return;
+        }
+        let bg_r = background.0 & 0xff;
+        let bg_g = (background.0 >> 8) & 0xff;
+        let bg_b = (background.0 >> 16) & 0xff;
+        let mut pixels = Vec::with_capacity(image.rgba.len());
+        for pixel in image.rgba.chunks_exact(4) {
+            let alpha = pixel[3] as u32;
+            let inverse = 255 - alpha;
+            let red = (pixel[0] as u32 * alpha + bg_r * inverse + 127) / 255;
+            let green = (pixel[1] as u32 * alpha + bg_g * inverse + 127) / 255;
+            let blue = (pixel[2] as u32 * alpha + bg_b * inverse + 127) / 255;
+            pixels.extend_from_slice(&[blue as u8, green as u8, red as u8, 255]);
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: image.width as i32,
+                biHeight: -(image.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let _ = SetStretchBltMode(hdc, HALFTONE);
+        let _ = StretchDIBits(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            0,
+            0,
+            image.width as i32,
+            image.height as i32,
+            Some(pixels.as_ptr().cast()),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+}
+
 unsafe fn draw_atlas_logo(
     hdc: HDC,
     left: i32,
     top: i32,
     size: i32,
-    tint: COLORREF,
+    theme: ShellTheme,
     background: COLORREF,
 ) {
     unsafe {
-        let supersample = 4;
-        let big = size.max(1) * supersample;
-        let memory = CreateCompatibleDC(Some(hdc));
-        let bitmap = CreateCompatibleBitmap(hdc, big, big);
-        let old_bitmap = SelectObject(memory, HGDIOBJ(bitmap.0));
-        fill(memory, 0, 0, big, big, background);
-        let stroke = ((big as f32) * 0.042).round().max(1.0) as i32;
-        let pen = CreatePen(PS_SOLID, stroke, tint);
-        let old_pen = SelectObject(memory, HGDIOBJ(pen.0));
-        let center = big / 2;
-        let radius = (big as f32 * 0.5 - stroke as f32 - 1.0).max(1.0) as f64;
-        for index in 0..18 {
-            let angle = index as f64 * std::f64::consts::TAU / 18.0;
-            let (inner, outer) = if index == 0 { (0.0, 1.0) } else { (0.5, 0.92) };
-            let x1 = center + (angle.cos() * radius * inner).round() as i32;
-            let y1 = center + (angle.sin() * radius * inner).round() as i32;
-            let x2 = center + (angle.cos() * radius * outer).round() as i32;
-            let y2 = center + (angle.sin() * radius * outer).round() as i32;
-            let _ = MoveToEx(memory, x1, y1, None);
-            let _ = LineTo(memory, x2, y2);
-        }
-        let _ = SelectObject(memory, old_pen);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        let _ = SetStretchBltMode(hdc, HALFTONE);
-        let _ = StretchBlt(
-            hdc,
+        let Some(image) = atlas_logo_image(theme) else {
+            return;
+        };
+        let rect = RECT {
             left,
             top,
-            size,
-            size,
-            Some(memory),
-            0,
-            0,
-            big,
-            big,
-            SRCCOPY,
-        );
-        let _ = SelectObject(memory, old_bitmap);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteDC(memory);
+            right: left + size,
+            bottom: top + size,
+        };
+        stretch_bitmap(hdc, &rect, image, background);
     }
 }
 
@@ -2249,7 +2445,7 @@ unsafe fn draw_chrome(
         let inner_gap = px(6.0, scale);
         let profile_width = profile_pad * 2 + avatar_size + inner_gap + label_width;
         let action_gap = tiny_gap;
-        let action_count = 6; // back, forward, home, theme, refresh, overflow
+        let action_count = 8; // back, forward, home, search, notifications, theme, refresh, overflow
         let actions_width = action_count * (button_size + action_gap) + profile_width;
         let window_control_width = px(40.0, scale);
         let window_controls_width = window_control_width * 3;
@@ -2276,7 +2472,7 @@ unsafe fn draw_chrome(
             pad,
             (height - brand_size) / 2,
             brand_size,
-            palette.ink,
+            model.theme,
             palette.paper,
         );
         let available = (strip_right - tab_origin).max(1);
@@ -2541,6 +2737,8 @@ unsafe fn draw_chrome(
                 "\u{E80F}",
                 ShellAction::Navigate("/dashboard".to_owned()),
             ),
+            (HIT_SEARCH, "\u{E721}", ShellAction::Search),
+            (HIT_NOTIFICATIONS, "\u{E7ED}", ShellAction::Notifications),
             (
                 HIT_THEME,
                 if model.theme == ShellTheme::Dark {
@@ -2603,17 +2801,38 @@ unsafe fn draw_chrome(
             right: profile_rect.left + profile_pad + avatar_size,
             bottom: profile_rect.top + (button_size - avatar_size) / 2 + avatar_size,
         };
-        rounded_fill(hdc, &avatar_rect, avatar_size / 2, palette.hover);
-        rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
-        let initials = initials_for(&display_name);
-        text(
-            hdc,
-            &initials,
-            &avatar_rect,
-            fonts.small,
-            palette.ink,
-            centered,
-        );
+        if let Some(avatar) = &model.avatar {
+            let saved = SaveDC(hdc);
+            if saved != 0 {
+                let region = CreateRoundRectRgn(
+                    avatar_rect.left,
+                    avatar_rect.top,
+                    avatar_rect.right + 1,
+                    avatar_rect.bottom + 1,
+                    avatar_size,
+                    avatar_size,
+                );
+                let _ = SelectClipRgn(hdc, Some(region));
+                stretch_bitmap(hdc, &avatar_rect, avatar, palette.hover);
+                let _ = RestoreDC(hdc, saved);
+                let _ = DeleteObject(HGDIOBJ(region.0));
+            } else {
+                stretch_bitmap(hdc, &avatar_rect, avatar, palette.hover);
+            }
+            rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
+        } else {
+            rounded_fill(hdc, &avatar_rect, avatar_size / 2, palette.hover);
+            rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
+            let initials = initials_for(&display_name);
+            text(
+                hdc,
+                &initials,
+                &avatar_rect,
+                fonts.small,
+                palette.ink,
+                centered,
+            );
+        }
         let label_rect = RECT {
             left: avatar_rect.right + inner_gap,
             top: profile_rect.top,
@@ -3015,5 +3234,53 @@ mod tests {
         let source = include_str!("native_shell.rs");
         assert!(source.contains("CreateWindowExW"));
         assert!(source.contains("DrawTextW"));
+        assert!(source.contains("atlas-icon-light.png"));
+        assert!(source.contains("atlas-icon-dark.png"));
+    }
+
+    #[test]
+    fn embedded_png_brand_assets_decode_and_follow_theme() {
+        let light = atlas_logo_image(ShellTheme::Light).expect("light PNG logo");
+        let dark = atlas_logo_image(ShellTheme::Dark).expect("dark PNG logo");
+        assert_eq!((light.width, light.height), (253, 253));
+        assert_eq!((dark.width, dark.height), (253, 253));
+        assert_ne!(light.rgba, dark.rgba);
+        assert!(light.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn keyboard_shortcuts_map_to_native_shell_actions() {
+        assert_eq!(
+            shortcut_action(b'K' as u16, true, false, false),
+            Some(ShellAction::Search)
+        );
+        assert_eq!(
+            shortcut_action(b'T' as u16, true, false, false),
+            Some(ShellAction::NewTab)
+        );
+        assert_eq!(
+            shortcut_action(b'W' as u16, true, false, false),
+            Some(ShellAction::CloseActiveTab)
+        );
+        assert_eq!(
+            shortcut_action(VK_TAB.0, true, false, true),
+            Some(ShellAction::SelectPreviousTab)
+        );
+        assert_eq!(
+            shortcut_action(VK_TAB.0, true, false, false),
+            Some(ShellAction::SelectNextTab)
+        );
+        assert_eq!(
+            shortcut_action(VK_F5.0, false, false, false),
+            Some(ShellAction::Reload)
+        );
+        assert_eq!(
+            shortcut_action(b'3' as u16, true, false, false),
+            Some(ShellAction::ActivateTab(2))
+        );
+        assert_eq!(
+            shortcut_action(0xBC, true, false, false),
+            Some(ShellAction::Navigate(SETTINGS_ROUTE.to_owned()))
+        );
     }
 }

@@ -72,6 +72,35 @@
   window.addEventListener("offline", report);
   window.addEventListener("atlas-profile-changed", report);
   window.addEventListener("atlas-shell-prefs-changed", report);
+  window.addEventListener("keydown", (event) => {
+    const key = event.key;
+    const lower = key.toLowerCase();
+    let action = null;
+    if (event.ctrlKey && !event.altKey) {
+      if (lower === "k") action = "search";
+      else if (lower === "r") action = "reload";
+      else if (lower === "t") action = "new_tab";
+      else if (lower === "w") action = "close_tab";
+      else if (key === "," || event.code === "Comma") action = "settings";
+      else if (key === "Tab") action = event.shiftKey ? "prev_tab" : "next_tab";
+      else if (/^[1-9]$/.test(key)) action = "tab:" + key;
+    } else if (event.altKey && !event.ctrlKey) {
+      if (key === "ArrowLeft") action = "back";
+      else if (key === "ArrowRight") action = "forward";
+    } else if (key === "F5") {
+      action = "reload";
+    }
+    if (!action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    fetch("/__atlas/shell-shortcut", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(action),
+      keepalive: true,
+    }).catch(() => {});
+  }, true);
   window.setInterval(report, 300);
   try {
     new MutationObserver(report).observe(document.documentElement, {
