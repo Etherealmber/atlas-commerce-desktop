@@ -11,16 +11,19 @@ use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 use serde::{Deserialize, Serialize};
 use tao::event_loop::EventLoopProxy;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt,
-    CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FillRect, GetStockObject,
-    GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC,
-    ScreenToClient, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
-    SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FF_DONTCARE, FONT_QUALITY, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    RestoreDC, RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
+    SetStretchBltMode, SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,16 +34,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DLGC_WANTALLKEYS,
     DLGC_WANTARROWS, DLGC_WANTTAB, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow, KillTimer,
     LoadCursorW, MSG, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATEAPP, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
     WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
+
+use crate::atlas_icons::{self, AtlasIcon};
 
 pub const TOOLBAR_HEIGHT_LOGICAL: f64 = 40.0;
 pub const TOOLBAR_CLASS: &str = "AtlasNativeShellTabs";
@@ -67,10 +72,12 @@ const ID_ACTIVE_NEW_GROUP: u32 = 400;
 const ID_ACTIVE_UNGROUP: u32 = 401;
 const ID_ACTIVE_GROUP_MENU: u32 = 402;
 const ID_ACTIVE_CLOSE_TAB: u32 = 403;
+const ID_ACTIVE_DETACH_TAB: u32 = 404;
 const ID_ACTIVE_GROUP_BASE: u32 = 420;
 const ID_TAB_NEW_GROUP: u32 = 200;
 const ID_TAB_UNGROUP: u32 = 201;
 const ID_TAB_CLOSE: u32 = 202;
+const ID_TAB_DETACH: u32 = 203;
 const ID_TAB_GROUP_BASE: u32 = 220;
 const ID_GROUP_TOGGLE: u32 = 300;
 const ID_GROUP_DISSOLVE: u32 = 301;
@@ -99,12 +106,17 @@ const HIT_CLOSE_WINDOW: u32 = 2010;
 const HIT_SEARCH: u32 = 2011;
 const HIT_NOTIFICATIONS: u32 = 2012;
 const HIT_LOGIN_LANGUAGE: u32 = 2013;
+const HIT_SETTINGS: u32 = 2014;
 const HIT_GROUP_BASE: u32 = 5000;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
 const WM_MBUTTONUP_MSG: u32 = 0x0208;
 const WM_RBUTTONUP_MSG: u32 = 0x0205;
 const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
+const WM_DPICHANGED_AFTERPARENT_MSG: u32 = 0x02E3;
+const WM_TIMER_MSG: u32 = 0x0113;
+const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
+const TOOLTIP_TIMER_ID: usize = 0x4100;
 const GROUP_COLORS: [(u8, u8, u8); 6] = [
     (37, 99, 235),
     (124, 58, 237),
@@ -170,6 +182,39 @@ struct Palette {
 
 const fn color(red: u8, green: u8, blue: u8) -> COLORREF {
     COLORREF((red as u32) | ((green as u32) << 8) | ((blue as u32) << 16))
+}
+
+fn colorref_to_rgb(value: COLORREF) -> u32 {
+    let raw = value.0;
+    ((raw & 0xff) << 16) | (raw & 0xff00) | ((raw >> 16) & 0xff)
+}
+
+fn round_top_level_window(hwnd: HWND, fallback_radius: i32) {
+    let preference = DWMWCP_ROUND;
+    let dwm_result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&preference) as u32,
+        )
+    };
+    if dwm_result.is_err() {
+        unsafe {
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect).is_ok() {
+                let region = CreateRoundRectRgn(
+                    0,
+                    0,
+                    rect.right + 1,
+                    rect.bottom + 1,
+                    (fallback_radius * 2).max(2),
+                    (fallback_radius * 2).max(2),
+                );
+                let _ = SetWindowRgn(hwnd, Some(region), true);
+            }
+        }
+    }
 }
 
 fn group_color(index: usize) -> COLORREF {
@@ -469,6 +514,32 @@ impl ShellModel {
         closing_active.then(|| self.tabs[self.active].path.clone())
     }
 
+    /// Removes a tab for tear-off and returns its route plus the route the
+    /// primary window should show when the active tab was removed.
+    pub fn detach_tab(&mut self, index: usize) -> Option<(String, Option<String>)> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        let closing_active = index == self.active;
+        let removed = self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            let path = self.status.prefs.new_tab_path().to_owned();
+            self.tabs.push(ShellTab {
+                title: route_title(&path),
+                path: path.clone(),
+                group: None,
+            });
+            self.active = 0;
+        } else if self.active > index {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        self.prune_groups();
+        let next = closing_active.then(|| self.tabs[self.active].path.clone());
+        Some((removed.path, next))
+    }
+
     /// Moves a tab into the insertion slot before removal. `drop_slot` is an
     /// index in the original vector in `0..=len()`.
     pub fn move_tab(&mut self, from: usize, drop_slot: usize) -> bool {
@@ -668,6 +739,7 @@ pub enum ShellAction {
     SelectNextTab,
     SelectPreviousTab,
     InvokePageAction(String),
+    DetachTab(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -695,6 +767,7 @@ pub enum ShellMenuResult {
     ToggleGroup(usize),
     SetGroupColor { group: usize, color: usize },
     DissolveGroup { group: usize },
+    DetachTab(usize),
 }
 
 #[derive(Clone)]
@@ -725,9 +798,21 @@ struct TabDrag {
     drop_slot: usize,
 }
 
+#[derive(Default)]
+struct TooltipState {
+    hwnd: isize,
+    source_hwnd: isize,
+    pending: Option<u32>,
+    shown: Option<u32>,
+    label: String,
+    scale: f64,
+    theme: ShellTheme,
+}
+
 struct ToolbarContext {
     model: Mutex<ShellModel>,
     ui: Mutex<UiLayout>,
+    tooltip: Mutex<TooltipState>,
     events: mpsc::Sender<ShellEvent>,
     wake: EventLoopProxy<()>,
 }
@@ -770,6 +855,10 @@ impl NativeShell {
                 drag: None,
                 sidebar_hits: Vec::new(),
                 sidebar_hovered: None,
+            }),
+            tooltip: Mutex::new(TooltipState {
+                scale: scale.max(0.5),
+                ..TooltipState::default()
             }),
             events,
             wake,
@@ -833,6 +922,26 @@ impl NativeShell {
             )
             .map_err(|error| format!("native sidebar unavailable: {error}"))?
         };
+        register_tooltip_class(hinstance)?;
+        let tooltip_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("AtlasNativeTooltip"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                Some(HWND(parent as *mut c_void)),
+                None,
+                Some(hinstance),
+                Some(raw),
+            )
+            .map_err(|error| format!("native tooltip unavailable: {error}"))?
+        };
+        round_top_level_window(tooltip_hwnd, px(8.0, scale.max(0.5)));
+        lock(&context.tooltip).hwnd = tooltip_hwnd.0 as isize;
         Ok(Self {
             hwnd,
             sidebar_hwnd,
@@ -945,6 +1054,14 @@ impl NativeShell {
     pub fn close_active_tab(&self) -> Option<String> {
         let index = lock(&self.context.model).active;
         self.close_tab(index)
+    }
+
+    pub fn detach_tab(&self, index: usize) -> Option<(String, Option<String>)> {
+        let detached = lock(&self.context.model).detach_tab(index);
+        if detached.is_some() {
+            self.invalidate();
+        }
+        detached
     }
 
     pub fn cycle_tab(&self, step: isize) -> Option<String> {
@@ -1090,6 +1207,7 @@ impl NativeShell {
             ID_ACTIVE_NEW_GROUP => Some(ShellMenuResult::CreateGroup { tab: active }),
             ID_ACTIVE_UNGROUP => Some(ShellMenuResult::UngroupTab { tab: active }),
             ID_ACTIVE_CLOSE_TAB => Some(ShellMenuResult::CloseTab(active)),
+            ID_ACTIVE_DETACH_TAB => Some(ShellMenuResult::DetachTab(active)),
             ID_ACTIVE_GROUP_MENU => active_group.and_then(|group| self.open_group_menu(group)),
             command if command >= ID_ACTIVE_GROUP_BASE => Some(ShellMenuResult::AssignGroup {
                 tab: active,
@@ -1301,6 +1419,11 @@ impl NativeShell {
             label: "Fermer l’onglet".to_owned(),
             icon: Some("\u{E8BB}"),
         });
+        entries.push(MenuEntry::Action {
+            id: ID_TAB_DETACH,
+            label: "Ouvrir dans une nouvelle fenêtre".to_owned(),
+            icon: None,
+        });
         let command = unsafe {
             show_custom_menu(
                 self.hwnd,
@@ -1313,6 +1436,7 @@ impl NativeShell {
             ID_TAB_NEW_GROUP => Some(ShellMenuResult::CreateGroup { tab: tab_index }),
             ID_TAB_UNGROUP => Some(ShellMenuResult::UngroupTab { tab: tab_index }),
             ID_TAB_CLOSE => Some(ShellMenuResult::CloseTab(tab_index)),
+            ID_TAB_DETACH => Some(ShellMenuResult::DetachTab(tab_index)),
             command if command >= ID_TAB_GROUP_BASE => Some(ShellMenuResult::AssignGroup {
                 tab: tab_index,
                 group: (command - ID_TAB_GROUP_BASE) as usize,
@@ -1484,6 +1608,11 @@ fn overflow_menu_entries() -> Vec<MenuEntry> {
             label: "Accueil (tableau de bord)".to_owned(),
             icon: Some("\u{E80F}"),
         },
+        MenuEntry::Action {
+            id: ID_ACTIVE_DETACH_TAB,
+            label: "Ouvrir l’onglet dans une nouvelle fenêtre".to_owned(),
+            icon: None,
+        },
         MenuEntry::Separator,
         MenuEntry::Action {
             id: ID_RELOAD,
@@ -1505,6 +1634,11 @@ fn active_tab_menu_entries(model: &ShellModel) -> Vec<MenuEntry> {
             icon: Some("\u{E8BB}"),
         });
     }
+    entries.push(MenuEntry::Action {
+        id: ID_ACTIVE_DETACH_TAB,
+        label: "Ouvrir l’onglet dans une nouvelle fenêtre".to_owned(),
+        icon: None,
+    });
     if tab.group.is_some() {
         entries.push(MenuEntry::Action {
             id: ID_ACTIVE_GROUP_MENU,
@@ -1836,8 +1970,7 @@ unsafe fn show_custom_menu(
         )
         .ok()?;
         let radius = px(MENU_RADIUS_LOGICAL, scale);
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-        let _ = SetWindowRgn(hwnd, Some(region), true);
+        round_top_level_window(hwnd, radius);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetFocus(Some(hwnd));
         let _ = SetCapture(hwnd);
@@ -1859,6 +1992,7 @@ unsafe fn show_custom_menu(
     }
 }
 
+#[cfg(test)]
 fn nav_glyph(path: &str) -> &'static str {
     let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
     match path {
@@ -1903,11 +2037,265 @@ fn default_nav_items() -> Vec<ShellNavItem> {
         ("/settings", "Paramètres"),
     ]
     .into_iter()
+    .filter(|(path, _)| *path != "/settings")
     .map(|(path, label)| ShellNavItem {
         path: path.to_owned(),
         label: label.to_owned(),
     })
     .collect()
+}
+
+fn tooltip_label(context: &ToolbarContext, id: u32) -> Option<String> {
+    if (HIT_SIDEBAR_BASE..HIT_SIDEBAR_BASE + 1000).contains(&id) {
+        let index = (id - HIT_SIDEBAR_BASE) as usize;
+        let model = lock(&context.model);
+        let mut nav = if model.status.nav.is_empty() {
+            default_nav_items()
+        } else {
+            model.status.nav.clone()
+        };
+        nav.retain(|item| !item.path.starts_with("/settings"));
+        return nav.get(index).map(|item| item.label.clone());
+    }
+    if (7000..8000).contains(&id) {
+        let index = (id - 7000) as usize;
+        return lock(&context.model)
+            .status
+            .actions
+            .get(index)
+            .map(|action| action.label.clone());
+    }
+    if (HIT_CLOSE_BASE..HIT_CLOSE_BASE + 1000).contains(&id) {
+        return Some("Fermer l’onglet".to_owned());
+    }
+    if (HIT_TAB_BASE..1000).contains(&id) {
+        let index = (id - HIT_TAB_BASE) as usize;
+        return lock(&context.model)
+            .tabs
+            .get(index)
+            .map(|tab| tab.title.clone());
+    }
+    let label = match id {
+        HIT_NEW_TAB => "Nouvel onglet",
+        HIT_BACK => "Retour",
+        HIT_FORWARD => "Avancer",
+        HIT_HOME => "Tableau de bord",
+        HIT_SEARCH => "Rechercher",
+        HIT_NOTIFICATIONS => "Notifications",
+        HIT_THEME => "Changer de thème",
+        HIT_RELOAD => "Recharger",
+        HIT_OVERFLOW => "Plus d’options",
+        HIT_PROFILE => "Compte Atlas",
+        HIT_LOGIN_LANGUAGE => "Langue",
+        HIT_MINIMIZE_WINDOW => "Réduire",
+        HIT_MAXIMIZE_WINDOW => "Agrandir",
+        HIT_CLOSE_WINDOW => "Fermer",
+        HIT_SETTINGS => "Paramètres",
+        _ => return None,
+    };
+    Some(label.to_owned())
+}
+
+unsafe fn hide_tooltip(context: &ToolbarContext) {
+    let mut tooltip = lock(&context.tooltip);
+    tooltip.pending = None;
+    tooltip.shown = None;
+    let hwnd = tooltip.hwnd;
+    let source_hwnd = tooltip.source_hwnd;
+    drop(tooltip);
+    if source_hwnd != 0 {
+        unsafe {
+            let _ = KillTimer(Some(HWND(source_hwnd as *mut c_void)), TOOLTIP_TIMER_ID);
+        }
+    }
+    if hwnd != 0 {
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut c_void), SW_HIDE);
+        }
+    }
+}
+
+unsafe fn update_tooltip(context: &ToolbarContext, source_hwnd: HWND, hovered_id: Option<u32>) {
+    let changed = {
+        let mut tooltip = lock(&context.tooltip);
+        if tooltip.pending == hovered_id {
+            false
+        } else {
+            tooltip.pending = hovered_id;
+            tooltip.shown = None;
+            if hovered_id.is_some() {
+                tooltip.source_hwnd = source_hwnd.0 as isize;
+            }
+            true
+        }
+    };
+    if !changed {
+        return;
+    }
+    unsafe {
+        if hovered_id.is_some() {
+            let _ = ShowWindow(HWND(lock(&context.tooltip).hwnd as *mut c_void), SW_HIDE);
+            let _ = SetTimer(Some(source_hwnd), TOOLTIP_TIMER_ID, 520, None);
+        } else {
+            hide_tooltip(context);
+        }
+    }
+}
+
+unsafe fn show_pending_tooltip(context: &ToolbarContext) {
+    let pending = {
+        let tooltip = lock(&context.tooltip);
+        let Some(pending) = tooltip.pending else {
+            return;
+        };
+        if tooltip.shown == Some(pending) || tooltip.hwnd == 0 {
+            return;
+        }
+        pending
+    };
+    let (hovered, sidebar_hovered, scale) = {
+        let ui = lock(&context.ui);
+        (ui.hovered, ui.sidebar_hovered, ui.scale)
+    };
+    if hovered != Some(pending) && sidebar_hovered != Some(pending) {
+        return;
+    }
+    let Some(label) = tooltip_label(context, pending) else {
+        return;
+    };
+    let theme = lock(&context.model).theme;
+    let hwnd = {
+        let mut tooltip = lock(&context.tooltip);
+        tooltip.shown = Some(pending);
+        tooltip.label = label.clone();
+        tooltip.scale = scale;
+        tooltip.theme = theme;
+        tooltip.hwnd
+    };
+    let source_hwnd = lock(&context.tooltip).source_hwnd;
+    if source_hwnd != 0 {
+        unsafe {
+            let _ = KillTimer(Some(HWND(source_hwnd as *mut c_void)), TOOLTIP_TIMER_ID);
+        }
+    }
+    let width = px((label.chars().count() as f64 * 6.8 + 24.0).max(44.0), scale);
+    let height = px(28.0, scale);
+    let mut cursor = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut cursor) };
+    let mut left = cursor.x + px(10.0, scale);
+    let mut top = cursor.y + px(18.0, scale);
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    if left + width > vx + vw - 4 {
+        left = (vx + vw - width - 4).max(vx);
+    }
+    if top + height > vy + vh - 4 {
+        top = (cursor.y - height - 8).max(vy);
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd as *mut c_void),
+            None,
+            left,
+            top,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+        let _ = ShowWindow(HWND(hwnd as *mut c_void), SW_SHOWNOACTIVATE);
+        let _ = InvalidateRect(Some(HWND(hwnd as *mut c_void)), None, true);
+    }
+}
+
+unsafe fn paint_tooltip(hwnd: HWND, context: &ToolbarContext) {
+    unsafe {
+        let mut paint_struct = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut paint_struct);
+        let mut rect = RECT::default();
+        if GetClientRect(hwnd, &mut rect).is_err() || rect.right <= 0 || rect.bottom <= 0 {
+            let _ = EndPaint(hwnd, &paint_struct);
+            return;
+        }
+        let (label, scale, theme) = {
+            let tooltip = lock(&context.tooltip);
+            (tooltip.label.clone(), tooltip.scale.max(0.5), tooltip.theme)
+        };
+        let palette = theme.palette();
+        let fonts = Fonts::new(scale);
+        // Draw the opaque tooltip directly on the window DC with ClearType.
+        // DWM rounds the top-level popup corners with anti-aliasing; the old
+        // off-screen GDI bitmap path made 1px text look jagged/striped.
+        fill(hdc, 0, 0, rect.right, rect.bottom, palette.ink);
+        text(
+            hdc,
+            &label,
+            &rect,
+            fonts.overlay,
+            palette.paper,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        fonts.delete();
+        let _ = EndPaint(hwnd, &paint_struct);
+    }
+}
+
+unsafe extern "system" fn tooltip_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX, create.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA_INDEX) as *const ToolbarContext;
+        if raw.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let context = &*raw;
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                paint_tooltip(hwnd, context);
+                LRESULT(0)
+            }
+            WM_MOUSEACTIVATE_MSG => LRESULT(3), // MA_NOACTIVATE
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+fn register_tooltip_class(hinstance: HINSTANCE) -> Result<(), String> {
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    let result = REGISTERED.get_or_init(|| {
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            lpfnWndProc: Some(tooltip_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: Default::default(),
+            hCursor: cursor,
+            hbrBackground: HBRUSH::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: w!("AtlasNativeTooltip"),
+            hIconSm: Default::default(),
+        };
+        let atom = unsafe { RegisterClassExW(&class) };
+        if atom == 0 {
+            Err("native tooltip window class registration failed".to_owned())
+        } else {
+            Ok(())
+        }
+    });
+    result.clone()
 }
 
 fn sidebar_hit_test(context: &ToolbarContext, x: i32, y: i32) -> Option<HitRegion> {
@@ -1940,11 +2328,12 @@ unsafe fn paint_sidebar(hwnd: HWND, context: &ToolbarContext) {
                 model.status.nav.clone(),
             )
         };
-        let nav = if nav.is_empty() {
+        let mut nav = if nav.is_empty() {
             default_nav_items()
         } else {
             nav
         };
+        nav.retain(|item| !item.path.starts_with("/settings"));
         let (scale, hovered) = {
             let ui = lock(&context.ui);
             (ui.scale, ui.sidebar_hovered)
@@ -2001,19 +2390,19 @@ unsafe fn paint_sidebar(hwnd: HWND, context: &ToolbarContext) {
             } else if hot {
                 rounded_fill(memory, &rect, px(10.0, scale), palette.hover);
             }
-            text(
+            let icon_color = if active {
+                palette.brand
+            } else if hot {
+                palette.ink
+            } else {
+                palette.muted
+            };
+            atlas_icons::draw_icon(
                 memory,
-                nav_glyph(&item.path),
+                atlas_icons::sidebar_icon(&item.path),
                 &rect,
-                fonts.icons,
-                if active {
-                    palette.brand
-                } else if hot {
-                    palette.ink
-                } else {
-                    palette.muted
-                },
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                colorref_to_rgb(icon_color),
+                px(20.0, scale),
             );
             hits.push(HitRegion {
                 id,
@@ -2054,6 +2443,13 @@ unsafe extern "system" fn sidebar_window_proc(
         }
         let context = &*raw;
         match msg {
+            WM_DPICHANGED_AFTERPARENT_MSG => {
+                // Tao delivers ScaleFactorChanged for the top-level window and
+                // native.rs resyncs both child rects + the WebView. Invalidate
+                // immediately so the first frame at the new DPI is crisp.
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 paint_sidebar(hwnd, context);
@@ -2075,6 +2471,7 @@ unsafe extern "system" fn sidebar_window_proc(
                     ui.sidebar_hovered = hovered;
                     changed
                 };
+                update_tooltip(context, hwnd, hovered);
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -2090,10 +2487,16 @@ unsafe extern "system" fn sidebar_window_proc(
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+                hide_tooltip(context);
+                LRESULT(0)
+            }
+            WM_TIMER_MSG => {
+                show_pending_tooltip(context);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 let (x, y) = mouse_position(lparam);
+                hide_tooltip(context);
                 if let Some(hit) = sidebar_hit_test(context, x, y) {
                     let _ = context.events.send(ShellEvent::Action(hit.action));
                     let _ = context.wake.send_event(());
@@ -2834,6 +3237,10 @@ unsafe extern "system" fn window_proc(
         }
         let context = &*raw;
         match msg {
+            WM_DPICHANGED_AFTERPARENT_MSG => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 paint(hwnd, context);
@@ -2857,12 +3264,14 @@ unsafe extern "system" fn window_proc(
             }
             WM_KILLFOCUS => {
                 lock(&context.ui).has_focus = false;
+                hide_tooltip(context);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
             WM_GETDLGCODE => LRESULT((DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTTAB) as isize),
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse_position(lparam);
+                hide_tooltip(context);
                 let hit = hit_test(context, x, y);
                 if let Some(hit) = &hit {
                     let mut ui = lock(&context.ui);
@@ -2930,6 +3339,7 @@ unsafe extern "system" fn window_proc(
                     ui.hovered = id;
                     changed
                 };
+                update_tooltip(context, hwnd, id);
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -2945,6 +3355,11 @@ unsafe extern "system" fn window_proc(
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+                hide_tooltip(context);
+                LRESULT(0)
+            }
+            WM_TIMER_MSG => {
+                show_pending_tooltip(context);
                 LRESULT(0)
             }
             WM_KEYDOWN => {
@@ -2998,10 +3413,21 @@ unsafe extern "system" fn window_proc(
             }
             WM_LBUTTONUP => {
                 let (x, y) = mouse_position(lparam);
+                let outside_strip = {
+                    let ui = lock(&context.ui);
+                    x < 0 || y < 0 || x >= ui.width || y >= ui.height
+                };
                 let drag = lock(&context.ui).drag.take();
                 if let Some(drag) = drag {
                     let _ = ReleaseCapture();
                     if drag.moved {
+                        if outside_strip {
+                            let _ = context
+                                .events
+                                .send(ShellEvent::Action(ShellAction::DetachTab(drag.source)));
+                            let _ = context.wake.send_event(());
+                            return LRESULT(0);
+                        }
                         let moved = {
                             let mut model = lock(&context.model);
                             model.move_tab(drag.source, drag.drop_slot)
@@ -3300,6 +3726,7 @@ unsafe fn rounded_stroke_width(hdc: HDC, rect: &RECT, radius: i32, color: COLORR
 
 struct Fonts {
     regular: HFONT,
+    overlay: HFONT,
     semibold: HFONT,
     icons: HFONT,
     small: HFONT,
@@ -3311,6 +3738,7 @@ impl Fonts {
         unsafe {
             Self {
                 regular: font(13.0, 400, scale, w!("Segoe UI")),
+                overlay: font_with_quality(12.5, 500, scale, w!("Segoe UI"), CLEARTYPE_QUALITY),
                 semibold: font(13.0, 600, scale, w!("Segoe UI")),
                 icons: font(15.0, 400, scale, w!("Segoe MDL2 Assets")),
                 small: font(10.0, 600, scale, w!("Segoe UI")),
@@ -3323,6 +3751,7 @@ impl Fonts {
         unsafe {
             for handle in [
                 self.regular,
+                self.overlay,
                 self.semibold,
                 self.icons,
                 self.small,
@@ -3335,6 +3764,16 @@ impl Fonts {
 }
 
 unsafe fn font(size: f64, weight: i32, scale: f64, face: PCWSTR) -> HFONT {
+    unsafe { font_with_quality(size, weight, scale, face, ANTIALIASED_QUALITY) }
+}
+
+unsafe fn font_with_quality(
+    size: f64,
+    weight: i32,
+    scale: f64,
+    face: PCWSTR,
+    quality: FONT_QUALITY,
+) -> HFONT {
     unsafe {
         CreateFontW(
             -px(size, scale),
@@ -3348,11 +3787,7 @@ unsafe fn font(size: f64, weight: i32, scale: f64, face: PCWSTR) -> HFONT {
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            // DrawTextW paints into an off-screen compatible bitmap before
-            // BitBlt. Grayscale antialiasing stays crisp there at every DPI;
-            // ClearType on that intermediate surface produces colored or
-            // seemingly stripped stems.
-            ANTIALIASED_QUALITY,
+            quality,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             face,
         )
@@ -3976,49 +4411,52 @@ unsafe fn draw_chrome(
         }
         let mut action_x = group_left;
         let quick = [
-            (HIT_BACK, "\u{E72B}", ShellAction::Back),
-            (HIT_FORWARD, "\u{E72A}", ShellAction::Forward),
+            (HIT_BACK, AtlasIcon::Back, ShellAction::Back),
+            (HIT_FORWARD, AtlasIcon::Forward, ShellAction::Forward),
             (
                 HIT_HOME,
-                "\u{E80F}",
+                AtlasIcon::Home,
                 ShellAction::Navigate("/dashboard".to_owned()),
             ),
-            (HIT_SEARCH, "\u{E721}", ShellAction::Search),
-            (HIT_NOTIFICATIONS, "\u{E7ED}", ShellAction::Notifications),
+            (HIT_SEARCH, AtlasIcon::Search, ShellAction::Search),
+            (
+                HIT_NOTIFICATIONS,
+                AtlasIcon::Notifications,
+                ShellAction::Notifications,
+            ),
             (
                 HIT_THEME,
                 if model.theme == ShellTheme::Dark {
-                    "\u{E706}"
+                    AtlasIcon::Sun
                 } else {
-                    "\u{E708}"
+                    AtlasIcon::Moon
                 },
                 ShellAction::ToggleTheme,
             ),
-            (HIT_RELOAD, "\u{E72C}", ShellAction::Reload),
-            (HIT_OVERFLOW, "\u{E712}", ShellAction::OpenOverflow),
+            (HIT_RELOAD, AtlasIcon::Reload, ShellAction::Reload),
+            (
+                HIT_SETTINGS,
+                AtlasIcon::Settings,
+                ShellAction::Navigate(SETTINGS_ROUTE.to_owned()),
+            ),
+            (HIT_OVERFLOW, AtlasIcon::Overflow, ShellAction::OpenOverflow),
         ];
-        for (id, glyph, action) in quick {
+        for (id, icon, action) in quick {
             let button = action_button_rect(action_x, button_top, button_size);
             if hovered == Some(id) {
                 rounded_fill(hdc, &button, tab_radius, palette.hover);
             }
-            let icon_rect = RECT {
-                left: button.left,
-                top: button.top,
-                right: button.right,
-                bottom: button.bottom,
+            let icon_color = if hovered == Some(id) {
+                palette.ink
+            } else {
+                palette.muted
             };
-            text(
+            atlas_icons::draw_icon(
                 hdc,
-                glyph,
-                &icon_rect,
-                fonts.icons,
-                if hovered == Some(id) {
-                    palette.ink
-                } else {
-                    palette.muted
-                },
-                centered,
+                icon,
+                &button,
+                colorref_to_rgb(icon_color),
+                px(18.0, scale),
             );
             hits.push(HitRegion {
                 id,
@@ -4388,7 +4826,7 @@ mod tests {
     fn native_sidebar_route_metadata_matches_web_navigation() {
         let items = default_nav_items();
         assert!(items.iter().any(|item| item.path == "/dashboard"));
-        assert!(items.iter().any(|item| item.path == "/settings"));
+        assert!(!items.iter().any(|item| item.path == "/settings"));
         assert_eq!(nav_glyph("/dashboard"), "\u{E80F}");
         assert_eq!(nav_glyph("/products"), "\u{E7B8}");
         assert_eq!(nav_glyph("/settings"), "\u{E713}");
@@ -4410,6 +4848,46 @@ mod tests {
         assert_eq!(parsed.actions, state.actions);
         assert!(parsed.actions[0].primary);
         assert_eq!(parsed.actions[0].label, "Ajouter un produit");
+    }
+
+    #[test]
+    fn tab_detach_removes_tab_and_keeps_primary_route_valid() {
+        let mut model = ShellModel::new(status("/dashboard", true));
+        model.new_tab();
+        model.new_tab();
+        model.tabs[1].path = "/products".to_owned();
+        model.tabs[1].title = "Produits & stock".to_owned();
+        model.active = 1;
+        let detached = model.detach_tab(1).expect("tab should detach");
+        assert_eq!(detached.0, "/products");
+        assert_eq!(detached.1.as_deref(), Some("/dashboard"));
+        assert_eq!(model.tabs.len(), 2);
+        assert_eq!(model.tabs[model.active].path, "/dashboard");
+    }
+
+    #[test]
+    fn detaching_the_last_tab_replaces_it_with_a_valid_dashboard_tab() {
+        let mut model = ShellModel::new(status("/dashboard", true));
+        model.active = 0;
+        let detached = model.detach_tab(0).expect("last tab should detach");
+        assert_eq!(detached.0, "/dashboard");
+        assert!(detached.1.is_some());
+        assert_eq!(model.tabs.len(), 1);
+        assert_eq!(model.tabs[0].path, "/dashboard");
+    }
+
+    #[test]
+    fn active_tab_menu_exposes_window_detach_command() {
+        let model = ShellModel::new(status("/dashboard", true));
+        let entries = active_tab_menu_entries(&model);
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_DETACH_TAB,
+                ..
+            }
+        )));
+        assert!(menu_result(ID_ACTIVE_DETACH_TAB).is_none());
     }
 
     #[test]
