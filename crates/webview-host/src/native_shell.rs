@@ -66,8 +66,11 @@ const ID_TAB_GROUP_BASE: u32 = 220;
 const ID_GROUP_TOGGLE: u32 = 300;
 const ID_GROUP_DISSOLVE: u32 = 301;
 const ID_GROUP_COLOR_BASE: u32 = 320;
+const ID_NOTIF_ALL: u32 = 599;
+const ID_NOTIF_BASE: u32 = 600;
 pub(crate) const SETTINGS_ROUTE: &str = "/settings?tab=desktop";
 const MENU_WIDTH_LOGICAL: f64 = 276.0;
+const NOTIFICATIONS_MENU_WIDTH_LOGICAL: f64 = 318.0;
 const MENU_RADIUS_LOGICAL: f64 = 12.0;
 
 const HIT_TAB_BASE: u32 = 1;
@@ -245,6 +248,29 @@ impl Default for ShellStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationTone {
+    Danger,
+    Warning,
+    Neutral,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellNotification {
+    pub title: String,
+    pub subtitle: String,
+    pub href: Option<String>,
+    pub glyph: &'static str,
+    pub tone: NotificationTone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShellNotifications {
+    pub total: usize,
+    pub available: bool,
+    pub items: Vec<ShellNotification>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellTab {
     pub path: String,
@@ -286,6 +312,7 @@ pub struct ShellModel {
     pub active: usize,
     pub groups: Vec<TabGroup>,
     avatar: Option<BitmapImage>,
+    notifications: ShellNotifications,
 }
 
 impl ShellModel {
@@ -298,6 +325,7 @@ impl ShellModel {
             active: 0,
             groups: Vec::new(),
             avatar: None,
+            notifications: ShellNotifications::default(),
         };
         model.apply_status(status);
         model
@@ -583,6 +611,7 @@ pub enum ShellAction {
     DragWindow,
     Search,
     Notifications,
+    OpenNotifications,
     CloseActiveTab,
     SelectNextTab,
     SelectPreviousTab,
@@ -593,6 +622,7 @@ pub enum ShellEvent {
     Status(ShellStatus),
     Action(ShellAction),
     Avatar(Vec<u8>),
+    Notifications(ShellNotifications),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -735,6 +765,18 @@ impl NativeShell {
             let mut model = lock(&self.context.model);
             let changed = model.avatar != next;
             model.avatar = next;
+            changed
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    pub fn set_notifications(&self, notifications: ShellNotifications) {
+        let changed = {
+            let mut model = lock(&self.context.model);
+            let changed = model.notifications != notifications;
+            model.notifications = notifications;
             changed
         };
         if changed {
@@ -948,6 +990,61 @@ impl NativeShell {
         menu_result(command)
     }
 
+    pub fn open_notifications_menu(&self) -> Option<ShellMenuResult> {
+        let notifications = lock(&self.context.model).notifications.clone();
+        let badge = if !notifications.available {
+            "Indisponible".to_owned()
+        } else if notifications.total == 0 {
+            "À jour".to_owned()
+        } else {
+            format!(
+                "{} alerte{}",
+                notifications.total,
+                if notifications.total > 1 { "s" } else { "" }
+            )
+        };
+        let mut entries = vec![MenuEntry::NotificationsHeader {
+            badge,
+            active: notifications.available && notifications.total > 0,
+        }];
+        let mut hrefs = Vec::with_capacity(notifications.items.len());
+        for (index, item) in notifications.items.iter().enumerate() {
+            entries.push(MenuEntry::Notification {
+                id: ID_NOTIF_BASE + index as u32,
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                glyph: item.glyph,
+                tone: item.tone,
+            });
+            hrefs.push(item.href.clone());
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Action {
+            id: ID_NOTIF_ALL,
+            label: "Voir la boîte d’actions".to_owned(),
+            icon: Some("\u{E72A}"),
+        });
+        let command = unsafe {
+            show_custom_menu(
+                self.hwnd,
+                &self.context,
+                ShellAction::OpenNotifications,
+                entries,
+            )
+        }?;
+        if command == ID_NOTIF_ALL {
+            Some(ShellMenuResult::Navigate("/actions".to_owned()))
+        } else if command >= ID_NOTIF_BASE {
+            hrefs
+                .get((command - ID_NOTIF_BASE) as usize)
+                .cloned()
+                .flatten()
+                .map(ShellMenuResult::Navigate)
+        } else {
+            None
+        }
+    }
+
     pub fn open_tab_menu(&self, tab_index: usize) -> Option<ShellMenuResult> {
         let (tab, groups) = {
             let model = lock(&self.context.model);
@@ -1083,6 +1180,17 @@ enum MenuEntry {
         subtitle: String,
         initials: String,
         avatar: Option<BitmapImage>,
+    },
+    NotificationsHeader {
+        badge: String,
+        active: bool,
+    },
+    Notification {
+        id: u32,
+        title: String,
+        subtitle: String,
+        glyph: &'static str,
+        tone: NotificationTone,
     },
     Action {
         id: u32,
@@ -1242,7 +1350,17 @@ struct MenuContext {
 
 impl MenuContext {
     fn new(entries: Vec<MenuEntry>, palette: Palette, scale: f64) -> Self {
-        let width = px(MENU_WIDTH_LOGICAL, scale);
+        let width = px(
+            if entries
+                .iter()
+                .any(|entry| matches!(entry, MenuEntry::NotificationsHeader { .. }))
+            {
+                NOTIFICATIONS_MENU_WIDTH_LOGICAL
+            } else {
+                MENU_WIDTH_LOGICAL
+            },
+            scale,
+        );
         let (item_rects, height) = layout_menu_items(&entries, width, scale);
         let selected = entries
             .iter()
@@ -1267,7 +1385,7 @@ impl MenuContext {
             .iter()
             .enumerate()
             .find_map(|(index, rect)| {
-                (matches!(self.entries[index], MenuEntry::Action { .. })
+                (entry_is_actionable(&self.entries[index])
                     && x >= rect.left
                     && x < rect.right
                     && y >= rect.top
@@ -1284,7 +1402,7 @@ impl MenuContext {
         let mut index = self.selected.unwrap_or(0) as i32;
         for _ in 0..count {
             index = (index + delta).rem_euclid(count);
-            if matches!(self.entries[index as usize], MenuEntry::Action { .. }) {
+            if entry_is_actionable(&self.entries[index as usize]) {
                 self.selected = Some(index as usize);
                 self.keyboard_focus = true;
                 self.hovered = None;
@@ -1294,13 +1412,20 @@ impl MenuContext {
     }
 
     fn choose_selected(&mut self) {
-        if let Some(MenuEntry::Action { id, .. }) =
+        if let Some(MenuEntry::Action { id, .. } | MenuEntry::Notification { id, .. }) =
             self.selected.and_then(|index| self.entries.get(index))
         {
             self.result = Some(*id);
             self.closed = true;
         }
     }
+}
+
+fn entry_is_actionable(entry: &MenuEntry) -> bool {
+    matches!(
+        entry,
+        MenuEntry::Action { .. } | MenuEntry::Notification { .. }
+    )
 }
 
 fn layout_menu_items(entries: &[MenuEntry], width: i32, scale: f64) -> (Vec<RECT>, i32) {
@@ -1312,6 +1437,8 @@ fn layout_menu_items(entries: &[MenuEntry], width: i32, scale: f64) -> (Vec<RECT
     for entry in entries {
         let height = match entry {
             MenuEntry::Header { .. } => px(62.0, scale),
+            MenuEntry::NotificationsHeader { .. } => px(54.0, scale),
+            MenuEntry::Notification { .. } => px(58.0, scale),
             MenuEntry::Action { .. } => px(34.0, scale),
             MenuEntry::Separator => px(9.0, scale),
         };
@@ -1334,6 +1461,7 @@ fn anchor_matches(open: &ShellAction, hit: &ShellAction) -> bool {
         (ShellAction::OpenTabMenu(tab), ShellAction::ActivateTab(index))
         | (ShellAction::OpenTabMenu(tab), ShellAction::CloseTab(index)) => tab == index,
         (ShellAction::OpenGroupMenu(group), ShellAction::ToggleGroup(index)) => group == index,
+        (ShellAction::OpenNotifications, ShellAction::Notifications) => true,
         _ => false,
     }
 }
@@ -1495,10 +1623,13 @@ unsafe extern "system" fn menu_window_proc(
             }
             WM_LBUTTONUP => {
                 let (x, y) = mouse_position(lparam);
-                if let Some(index) = context.action_at(x, y)
-                    && let MenuEntry::Action { id, .. } = &context.entries[index]
-                {
-                    context.result = Some(*id);
+                if let Some(index) = context.action_at(x, y) {
+                    match &context.entries[index] {
+                        MenuEntry::Action { id, .. } | MenuEntry::Notification { id, .. } => {
+                            context.result = Some(*id);
+                        }
+                        _ => {}
+                    }
                 }
                 context.closed = true;
                 LRESULT(0)
@@ -1531,6 +1662,18 @@ unsafe extern "system" fn menu_window_proc(
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+fn notification_tone_colors(tone: NotificationTone, palette: Palette) -> (COLORREF, COLORREF) {
+    let dark = palette.paper == color(24, 24, 27);
+    match (tone, dark) {
+        (NotificationTone::Warning, false) => (color(254, 243, 199), color(180, 83, 9)),
+        (NotificationTone::Warning, true) => (color(66, 49, 25), color(251, 191, 36)),
+        (NotificationTone::Danger, false) => (color(254, 226, 226), color(185, 28, 28)),
+        (NotificationTone::Danger, true) => (color(63, 30, 30), color(248, 113, 113)),
+        (NotificationTone::Neutral, false) => (color(226, 232, 240), color(71, 85, 105)),
+        (NotificationTone::Neutral, true) => (color(39, 39, 42), color(161, 161, 170)),
     }
 }
 
@@ -1567,6 +1710,126 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
         for (index, entry) in context.entries.iter().enumerate() {
             let rect = context.item_rects[index];
             match entry {
+                MenuEntry::NotificationsHeader { badge, active } => {
+                    let badge_width = text_width(memory, badge, fonts.caption) + px(18.0, scale);
+                    let badge_rect = RECT {
+                        left: (rect.right - px(12.0, scale) - badge_width)
+                            .max(rect.left + px(100.0, scale)),
+                        top: rect.top + (rect.bottom - rect.top - px(24.0, scale)) / 2,
+                        right: rect.right - px(12.0, scale),
+                        bottom: rect.top
+                            + (rect.bottom - rect.top - px(24.0, scale)) / 2
+                            + px(24.0, scale),
+                    };
+                    let (badge_background, badge_foreground) = if *active {
+                        notification_tone_colors(NotificationTone::Warning, palette)
+                    } else {
+                        (palette.hover, palette.muted)
+                    };
+                    let title_rect = RECT {
+                        left: rect.left + px(12.0, scale),
+                        top: rect.top,
+                        right: badge_rect.left - px(8.0, scale),
+                        bottom: rect.bottom,
+                    };
+                    text(
+                        memory,
+                        "Notifications",
+                        &title_rect,
+                        fonts.semibold,
+                        palette.ink,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    rounded_fill(memory, &badge_rect, px(10.0, scale), badge_background);
+                    text(
+                        memory,
+                        badge,
+                        &badge_rect,
+                        fonts.caption,
+                        badge_foreground,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                MenuEntry::Notification {
+                    title,
+                    subtitle,
+                    glyph,
+                    tone,
+                    ..
+                } => {
+                    let active = (context.keyboard_focus && context.selected == Some(index))
+                        || context.hovered == Some(index);
+                    let inset = RECT {
+                        left: rect.left + px(1.0, scale),
+                        top: rect.top + px(1.0, scale),
+                        right: rect.right - px(1.0, scale),
+                        bottom: rect.bottom - px(1.0, scale),
+                    };
+                    if active {
+                        rounded_fill(memory, &inset, px(8.0, scale), palette.hover);
+                    }
+                    let icon_size = px(34.0, scale);
+                    let icon_rect = RECT {
+                        left: rect.left + px(12.0, scale),
+                        top: rect.top + (rect.bottom - rect.top - icon_size) / 2,
+                        right: rect.left + px(12.0, scale) + icon_size,
+                        bottom: rect.top + (rect.bottom - rect.top - icon_size) / 2 + icon_size,
+                    };
+                    let (icon_background, icon_foreground) =
+                        notification_tone_colors(*tone, palette);
+                    rounded_fill(memory, &icon_rect, px(9.0, scale), icon_background);
+                    text(
+                        memory,
+                        glyph,
+                        &icon_rect,
+                        fonts.icons,
+                        icon_foreground,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let content_left = icon_rect.right + px(12.0, scale);
+                    let title_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(8.0, scale),
+                        right: rect.right - px(32.0, scale),
+                        bottom: rect.top + px(31.0, scale),
+                    };
+                    text(
+                        memory,
+                        title,
+                        &title_rect,
+                        fonts.semibold,
+                        palette.ink,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let subtitle_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(29.0, scale),
+                        right: rect.right - px(32.0, scale),
+                        bottom: rect.bottom - px(7.0, scale),
+                    };
+                    text(
+                        memory,
+                        subtitle,
+                        &subtitle_rect,
+                        fonts.caption,
+                        palette.muted,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let chevron_rect = RECT {
+                        left: rect.right - px(30.0, scale),
+                        top: rect.top,
+                        right: rect.right - px(8.0, scale),
+                        bottom: rect.bottom,
+                    };
+                    text(
+                        memory,
+                        "\u{E76C}",
+                        &chevron_rect,
+                        fonts.icons,
+                        palette.muted,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
                 MenuEntry::Header {
                     title,
                     subtitle,
