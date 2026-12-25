@@ -2,6 +2,24 @@
 // touches credentials; the tab bar and menus are drawn by native_shell.rs.
 (() => {
   let last = "";
+  let lastPath = "";
+  const dismissWebPopovers = () => {
+    try {
+      window.dispatchEvent(new Event("atlas-search-close"));
+      for (const selector of [".ac-topbar-menu-backdrop", ".ac-lang-backdrop"]) {
+        const backdrop = document.querySelector(selector);
+        if (backdrop instanceof HTMLElement && backdrop.offsetParent !== null) backdrop.click();
+      }
+      const modifiers = { bubbles: true, cancelable: true, clientX: 0, clientY: 0, button: 0 };
+      document.dispatchEvent(new MouseEvent("mousedown", modifiers));
+      window.dispatchEvent(new PointerEvent("pointerdown", {
+        ...modifiers,
+        pointerType: "mouse",
+        isPrimary: true,
+      }));
+    } catch { /* web popover dismissal is best effort */ }
+  };
+  window.__atlasDismissWebPopovers = dismissWebPopovers;
   const readShellPrefs = () => {
     const fallback = { compactTabs: false, wheelCyclesTabs: true, newTab: "dashboard" };
     try {
@@ -42,15 +60,23 @@
   };
   const report = () => {
     try {
+      if (document.visibilityState === "hidden") return;
       const root = document.documentElement;
       applyRailChrome();
+      const currentPath = location.pathname + location.search;
+      if (lastPath && currentPath !== lastPath) dismissWebPopovers();
+      lastPath = currentPath;
       const name = (localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "").trim();
       const authenticated = !!document.querySelector(".ac-topbar-user-btn") || !!localStorage.getItem("stock_auth_user");
+      const rawLang = (localStorage.getItem("atlas_lang") || root.getAttribute("lang") || root.dataset.lang || "fr").toLowerCase();
+      const lang = ["fr", "en", "ar"].includes(rawLang) ? rawLang : "fr";
       const state = {
-        path: location.pathname + location.search,
+        path: currentPath,
         theme: root.getAttribute("data-theme") === "dark" ? "dark" : "light",
         name: name.slice(0, 120),
         role: (localStorage.getItem("stock_role") || "").trim().slice(0, 60),
+        username: (localStorage.getItem("stock_auth_user") || "").trim().slice(0, 120),
+        lang,
         authenticated,
         prefs: readShellPrefs(),
       };
@@ -72,6 +98,12 @@
   window.addEventListener("offline", report);
   window.addEventListener("atlas-profile-changed", report);
   window.addEventListener("atlas-shell-prefs-changed", report);
+  window.addEventListener("atlas-language", report);
+  window.addEventListener("blur", dismissWebPopovers);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") dismissWebPopovers();
+    else report();
+  });
   window.addEventListener("keydown", (event) => {
     const key = event.key;
     const lower = key.toLowerCase();
@@ -101,7 +133,7 @@
       keepalive: true,
     }).catch(() => {});
   }, true);
-  window.setInterval(report, 300);
+  window.setInterval(report, 1000);
   try {
     new MutationObserver(report).observe(document.documentElement, {
       attributes: true,

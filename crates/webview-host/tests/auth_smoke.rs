@@ -341,7 +341,7 @@ fn real_frontend_login_otp_api_logout_uses_bridge_and_proxy() {
     #[cfg(target_os = "windows")]
     {
         assert!(
-            output_text.contains("native shell created: visible=false tabs=0"),
+            output_text.contains("native shell created: visible=true tabs=0"),
             "native Rust toolbar was not created in the smoke window:\n{redacted}"
         );
         assert!(

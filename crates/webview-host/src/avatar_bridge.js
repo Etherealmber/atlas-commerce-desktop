@@ -30,6 +30,7 @@
 
   const sync = async () => {
     if (busy) return;
+    if (document.visibilityState === "hidden") return;
     const button = document.querySelector(".ac-topbar-user-btn");
     if (!button) {
       clearAvatar();
@@ -92,7 +93,10 @@
   };
 
   sync();
-  window.setInterval(sync, 350);
+  window.setInterval(sync, 1500);
   window.addEventListener("atlas-profile-changed", sync);
   window.addEventListener("atlas-avatar-changed", sync);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") sync();
+  });
 })();
