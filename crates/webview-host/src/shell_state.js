@@ -70,6 +70,16 @@
       const authenticated = !!document.querySelector(".ac-topbar-user-btn") || !!localStorage.getItem("stock_auth_user");
       const rawLang = (localStorage.getItem("atlas_lang") || root.getAttribute("lang") || root.dataset.lang || "fr").toLowerCase();
       const lang = ["fr", "en", "ar"].includes(rawLang) ? rawLang : "fr";
+      const nav = [];
+      const seenPaths = new Set();
+      for (const link of document.querySelectorAll(".ac-sidebar nav a[href]")) {
+        const path = link.getAttribute("href") || "";
+        if (!path.startsWith("/") || path.startsWith("//") || seenPaths.has(path) || nav.length >= 24) continue;
+        const label = (link.querySelector(".nav-label")?.textContent || link.getAttribute("aria-label") || link.textContent || "").trim().slice(0, 60);
+        if (!label) continue;
+        seenPaths.add(path);
+        nav.push({ path, label });
+      }
       const state = {
         path: currentPath,
         theme: root.getAttribute("data-theme") === "dark" ? "dark" : "light",
@@ -77,6 +87,7 @@
         role: (localStorage.getItem("stock_role") || "").trim().slice(0, 60),
         username: (localStorage.getItem("stock_auth_user") || "").trim().slice(0, 120),
         lang,
+        nav,
         authenticated,
         prefs: readShellPrefs(),
       };

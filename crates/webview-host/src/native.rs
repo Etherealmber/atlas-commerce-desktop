@@ -22,8 +22,9 @@ use crate::bridge::{
 use crate::desktop_settings::{DesktopSettings, DesktopSettingsCommand};
 #[cfg(target_os = "windows")]
 use crate::native_shell::{
-    NativeShell, NotificationTone, ShellAction, ShellEvent, ShellMenuResult, ShellModel,
-    ShellNotification, ShellNotifications, ShellStatus, ShellTheme, TOOLBAR_HEIGHT_LOGICAL,
+    NativeShell, NotificationTone, SIDEBAR_WIDTH_LOGICAL, ShellAction, ShellEvent, ShellMenuResult,
+    ShellModel, ShellNotification, ShellNotifications, ShellStatus, ShellTheme,
+    TOOLBAR_HEIGHT_LOGICAL,
 };
 #[cfg(target_os = "windows")]
 use atlas_api::models::{Alert, NavBadges};
@@ -188,6 +189,7 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 /// creates DOM and never reads or writes a session credential.
 const SHELL_STATE_SCRIPT: &str = include_str!("shell_state.js");
 const AVATAR_SCRIPT: &str = include_str!("avatar_bridge.js");
+const SIDEBAR_SCRIPT: &str = include_str!("native_sidebar.js");
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
 /// trip. The title is the only signal read by Rust; no credential is involved.
@@ -850,7 +852,11 @@ fn api_proxy_binary_unsupported() -> HttpResponse<Cow<'static, [u8]>> {
 }
 
 #[cfg(target_os = "windows")]
-fn webview_bounds(window: &tao::window::Window, chrome_visible: bool) -> Rect {
+fn webview_bounds(
+    window: &tao::window::Window,
+    chrome_visible: bool,
+    sidebar_visible: bool,
+) -> Rect {
     let size = window.inner_size();
     let scale = window.scale_factor().max(0.5);
     let top = if chrome_visible {
@@ -858,10 +864,15 @@ fn webview_bounds(window: &tao::window::Window, chrome_visible: bool) -> Rect {
     } else {
         0.0
     };
-    let width = (size.width as f64 / scale).max(1.0);
+    let left = if sidebar_visible {
+        SIDEBAR_WIDTH_LOGICAL
+    } else {
+        0.0
+    };
+    let width = (size.width as f64 / scale - left).max(1.0);
     let height = (size.height as f64 / scale - top).max(1.0);
     Rect {
-        position: LogicalPosition::new(0.0, top).into(),
+        position: LogicalPosition::new(left, top).into(),
         size: LogicalSize::new(width, height).into(),
     }
 }
@@ -881,7 +892,11 @@ fn sync_webview_layout(webview: &wry::WebView, shell: &NativeShell, window: &tao
         return;
     }
     shell.resize(size.width as i32, size.height as i32, window.scale_factor());
-    let _ = webview.set_bounds(webview_bounds(window, shell.visible()));
+    let _ = webview.set_bounds(webview_bounds(
+        window,
+        shell.visible(),
+        shell.show_sidebar(),
+    ));
 }
 
 #[cfg(target_os = "windows")]
@@ -1246,6 +1261,7 @@ pub fn run_with_bridge(
             role: _initial_role.clone(),
             username: String::new(),
             lang: "fr".to_owned(),
+            nav: Vec::new(),
             authenticated: _initial_authenticated,
             prefs: Default::default(),
         });
@@ -1297,7 +1313,7 @@ pub fn run_with_bridge(
 }})();"#
         );
         format!(
-            "window.__atlasDesktopHost = {{ nativeShell: true }};\n{bootstrap_script}\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}\n{AVATAR_SCRIPT}"
+            "window.__atlasDesktopHost = {{ nativeShell: true }};\n{bootstrap_script}\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}\n{AVATAR_SCRIPT}\n{SIDEBAR_SCRIPT}"
         )
     } else {
         format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}")
@@ -1592,9 +1608,11 @@ pub fn run_with_bridge(
     #[cfg(target_os = "windows")]
     {
         use wry::WebViewBuilderExtWindows;
-        builder = builder
-            .with_https_scheme(true)
-            .with_bounds(webview_bounds(&window, native_shell.visible()));
+        builder = builder.with_https_scheme(true).with_bounds(webview_bounds(
+            &window,
+            native_shell.visible(),
+            native_shell.show_sidebar(),
+        ));
     }
     if smoke_test {
         builder = builder.with_on_page_load_handler(move |event, url| {
@@ -1846,6 +1864,8 @@ mod tests {
         assert!(AVATAR_SCRIPT.contains("/__atlas/shell-avatar"));
         assert!(AVATAR_SCRIPT.contains("svg.ac-topbar-avatar"));
         assert!(AVATAR_SCRIPT.contains("setInterval(sync, 1500)"));
+        assert!(SIDEBAR_SCRIPT.contains("atlas-native-sidebar"));
+        assert!(SIDEBAR_SCRIPT.contains("grid-template-columns: minmax(0, 1fr)"));
     }
 
     #[test]
@@ -1864,6 +1884,7 @@ mod tests {
             role: "owner".to_owned(),
             username: "owner".to_owned(),
             lang: "fr".to_owned(),
+            nav: Vec::new(),
             authenticated,
             prefs: Default::default(),
         };
