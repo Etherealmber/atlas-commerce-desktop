@@ -270,7 +270,7 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
   const runLoginFlow = async () => {
     if (!config?.username || !config?.password || !config?.otp) throw new Error("missing_smoke_args");
     const usernameInput = await waitFor(() => document.querySelector("#username"), 20000, "username_input");
-    const passwordInput = await waitFor(() => document.querySelector("#password"), 5000, "password_input");
+    const passwordInput = await waitFor(() => document.querySelector("#password"), 20000, "password_input");
     if (usernameInput.disabled || passwordInput.disabled) throw new Error("login_input_disabled");
     fill(usernameInput, config.username);
     fill(passwordInput, config.password);
