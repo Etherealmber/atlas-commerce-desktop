@@ -276,12 +276,20 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
   const runLoginFlow = async () => {
     if (!config?.username || !config?.password || !config?.otp) throw new Error("missing_smoke_args");
     const usernameInput = await waitFor(() => document.querySelector("#username"), 20000, "username_input");
-    const passwordInput = await waitFor(() => document.querySelector("#password"), 20000, "password_input");
-    if (usernameInput.disabled || passwordInput.disabled) throw new Error("login_input_disabled");
+    if (usernameInput.disabled) throw new Error("login_input_disabled");
     fill(usernameInput, config.username);
+    let passwordInput = document.querySelector("#password");
+    if (!passwordInput) {
+      await sleep(150);
+      const confirm = usernameInput.closest("form")?.querySelector('button[type="submit"]');
+      if (!confirm || confirm.disabled) throw new Error("login_confirm_unavailable");
+      confirm.click();
+      passwordInput = await waitFor(() => document.querySelector("#password"), 20000, "password_input");
+    }
+    if (passwordInput.disabled) throw new Error("login_input_disabled");
     fill(passwordInput, config.password);
     await sleep(150);
-    const form = usernameInput.closest("form");
+    const form = passwordInput.closest("form");
     const submit = form?.querySelector('button[type="submit"]');
     if (!submit || submit.disabled) throw new Error("login_submit_unavailable");
     submit.click();
