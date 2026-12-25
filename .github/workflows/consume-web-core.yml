@@ -1,0 +1,171 @@
+name: Consume web-core artifact
+
+# Downloads the compiled web-core client from Etherealmber/atlas-commerce and
+# opens or updates a PR that replaces crates/webview-host/web-dist. It never
+# changes desktop application source, Cargo files, or release notes.
+on:
+  repository_dispatch:
+    types: [web-core-built]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Web-core frontend-guard run ID'
+        required: true
+        type: string
+      sha:
+        description: 'Expected web-core commit SHA (optional)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: consume-web-core-${{ github.event.client_payload.sha || github.event.client_payload.run_id || inputs.run_id || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  sync-web-dist:
+    name: Sync web-core web-dist
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out desktop main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve web-core run metadata
+        id: source
+        env:
+          WEB_CORE_READ_TOKEN: ${{ secrets.WEB_CORE_READ_TOKEN }}
+          RUN_ID: ${{ github.event.client_payload.run_id || inputs.run_id }}
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WEB_CORE_READ_TOKEN:-}" ]; then
+            echo "::error::WEB_CORE_READ_TOKEN is not configured in Etherealmber/atlas-commerce-desktop. Create a fine-grained PAT or GitHub App token with Actions: read on Etherealmber/atlas-commerce."
+            exit 1
+          fi
+          if [ -z "${RUN_ID:-}" ] || ! printf '%s' "$RUN_ID" | grep -qE '^[0-9]+$'; then
+            echo "::error::No valid web-core run_id was supplied. Trigger repository_dispatch web-core-built or run this workflow manually with run_id."
+            exit 1
+          fi
+          run_json=$(curl -fsS -H "Authorization: Bearer $WEB_CORE_READ_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/Etherealmber/atlas-commerce/actions/runs/$RUN_ID")
+          sha=$(printf '%s' "$run_json" | jq -r '.head_sha // empty')
+          repo=$(printf '%s' "$run_json" | jq -r '.repository.full_name // empty')
+          status=$(printf '%s' "$run_json" | jq -r '.status // empty')
+          conclusion=$(printf '%s' "$run_json" | jq -r '.conclusion // empty')
+          if [ "$repo" != "Etherealmber/atlas-commerce" ]; then
+            echo "::error::Run $RUN_ID is not from Etherealmber/atlas-commerce (got $repo)."
+            exit 1
+          fi
+          if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]; then
+            echo "::error::Web-core run $RUN_ID is not a completed successful run (status=$status, conclusion=$conclusion)."
+            exit 1
+          fi
+          if ! printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "::error::Web-core run $RUN_ID did not report a valid head SHA."
+            exit 1
+          fi
+          if [ -n "${PAYLOAD_SHA:-}" ] && [ "$sha" != "$PAYLOAD_SHA" ]; then
+            echo "::error::Web-core run $RUN_ID head SHA $sha does not match dispatched SHA $PAYLOAD_SHA."
+            exit 1
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${sha:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Download web-core artifact
+        env:
+          GH_TOKEN: ${{ secrets.WEB_CORE_READ_TOKEN }}
+          RUN_ID: ${{ steps.source.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          rm -rf .atlas-temp/web-core-dist
+          if ! gh run download "$RUN_ID" --repo Etherealmber/atlas-commerce --name web-core-dist --dir .atlas-temp/web-core-dist; then
+            echo "::error::Could not download artifact web-core-dist from Etherealmber/atlas-commerce run $RUN_ID. Check the artifact exists and WEB_CORE_READ_TOKEN has Actions: read."
+            exit 1
+          fi
+
+      - name: Validate web-core dist/client
+        run: |
+          set -euo pipefail
+          dist=".atlas-temp/web-core-dist"
+          test -f "$dist/index.html" || { echo "::error::Downloaded artifact is missing index.html"; exit 1; }
+          grep -qE '/assets/index-[^"]+\.js' "$dist/index.html" || { echo "::error::Downloaded index.html does not reference hashed assets"; exit 1; }
+          test -n "$(ls "$dist"/assets/*.js 2>/dev/null | head -1)" || { echo "::error::Downloaded artifact is missing hashed JS assets"; exit 1; }
+          test -f "$dist/SHA256SUMS.txt" || { echo "::error::Downloaded artifact is missing SHA256SUMS.txt"; exit 1; }
+          (cd "$dist" && sha256sum -c SHA256SUMS.txt)
+
+      - name: Replace crates/webview-host/web-dist
+        run: |
+          set -euo pipefail
+          test -d crates/webview-host/web-dist || { echo "::error::crates/webview-host/web-dist directory is missing"; exit 1; }
+          find crates/webview-host/web-dist -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          cp -a .atlas-temp/web-core-dist/. crates/webview-host/web-dist/
+          rm -rf .atlas-temp
+          unexpected=$(git status --porcelain | cut -c4- | grep -v '^crates/webview-host/web-dist/' || true)
+          if [ -n "$unexpected" ]; then
+            echo "::error::Unexpected files changed outside crates/webview-host/web-dist:"
+            echo "$unexpected"
+            exit 1
+          fi
+
+      - name: Commit web-dist update on automation branch
+        id: commit
+        env:
+          RUN_ID: ${{ steps.source.outputs.run_id }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SHORT_SHA: ${{ steps.source.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          branch="automation/web-core-${SHORT_SHA}"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add -A crates/webview-host/web-dist
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "crates/webview-host/web-dist already matches web-core $SHORT_SHA; no commit needed."
+            exit 0
+          fi
+          staged=$(git diff --cached --name-only)
+          if printf '%s\n' "$staged" | grep -vq '^crates/webview-host/web-dist/'; then
+            echo "::error::Refusing to commit files outside crates/webview-host/web-dist."
+            exit 1
+          fi
+          git commit -m "chore(web-core): sync web-dist from ${SHORT_SHA}" -m "Source web-core SHA: ${SOURCE_SHA}" -m "Web-core frontend-guard run ID: ${RUN_ID}" -m "Workflow: https://github.com/Etherealmber/atlas-commerce/actions/runs/${RUN_ID}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push branch and open or update PR
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.source.outputs.run_id }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SHORT_SHA: ${{ steps.source.outputs.short_sha }}
+          BRANCH: ${{ steps.commit.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          title="chore(web-core): sync web-dist from ${SHORT_SHA}"
+          body=$(printf 'Automated sync of the compiled web-core client into crates/webview-host/web-dist.\n\n- Source web-core SHA: `%s`\n- Web-core frontend-guard run ID: `%s`\n- Artifact: `web-core-dist`\n\nOnly crates/webview-host/web-dist is replaced. No app code, Cargo files, or release notes are changed.' "$SOURCE_SHA" "$RUN_ID")
+          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr_number" ]; then
+            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            url=$(gh pr view "$pr_number" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+            echo "Updated PR $url"
+          else
+            url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "$title" --body "$body")
+            echo "Opened PR $url"
+          fi
+          {
+            echo "### Web-core web-dist sync"
+            echo
+            echo "- Source web-core SHA: \`${SOURCE_SHA}\`"
+            echo "- Web-core run ID: \`${RUN_ID}\`"
+            echo "- PR: ${url}"
+          } >> "$GITHUB_STEP_SUMMARY"
