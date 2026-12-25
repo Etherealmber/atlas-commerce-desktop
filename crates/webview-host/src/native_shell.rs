@@ -34,7 +34,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DLGC_WANTALLKEYS,
     DLGC_WANTARROWS, DLGC_WANTTAB, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow, KillTimer,
     LoadCursorW, MSG, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
@@ -801,6 +801,7 @@ struct TabDrag {
 #[derive(Default)]
 struct TooltipState {
     hwnd: isize,
+    source_hwnd: isize,
     pending: Option<u32>,
     shown: Option<u32>,
     label: String,
@@ -2100,7 +2101,13 @@ unsafe fn hide_tooltip(context: &ToolbarContext) {
     tooltip.pending = None;
     tooltip.shown = None;
     let hwnd = tooltip.hwnd;
+    let source_hwnd = tooltip.source_hwnd;
     drop(tooltip);
+    if source_hwnd != 0 {
+        unsafe {
+            let _ = KillTimer(Some(HWND(source_hwnd as *mut c_void)), TOOLTIP_TIMER_ID);
+        }
+    }
     if hwnd != 0 {
         unsafe {
             let _ = ShowWindow(HWND(hwnd as *mut c_void), SW_HIDE);
@@ -2116,6 +2123,9 @@ unsafe fn update_tooltip(context: &ToolbarContext, source_hwnd: HWND, hovered_id
         } else {
             tooltip.pending = hovered_id;
             tooltip.shown = None;
+            if hovered_id.is_some() {
+                tooltip.source_hwnd = source_hwnd.0 as isize;
+            }
             true
         }
     };
@@ -2162,6 +2172,12 @@ unsafe fn show_pending_tooltip(context: &ToolbarContext) {
         tooltip.theme = theme;
         tooltip.hwnd
     };
+    let source_hwnd = lock(&context.tooltip).source_hwnd;
+    if source_hwnd != 0 {
+        unsafe {
+            let _ = KillTimer(Some(HWND(source_hwnd as *mut c_void)), TOOLTIP_TIMER_ID);
+        }
+    }
     let width = px((label.chars().count() as f64 * 6.8 + 24.0).max(44.0), scale);
     let height = px(28.0, scale);
     let mut cursor = POINT::default();
