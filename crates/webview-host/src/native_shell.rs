@@ -20,10 +20,10 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FONT_QUALITY, FillRect, GetStockObject, GetTextExtentPoint32W, HALFTONE, HBRUSH,
-    HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
-    RestoreDC, RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
-    SetStretchBltMode, SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
+    FF_DONTCARE, FONT_QUALITY, FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RestoreDC,
+    RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -107,6 +107,7 @@ const HIT_SEARCH: u32 = 2011;
 const HIT_NOTIFICATIONS: u32 = 2012;
 const HIT_LOGIN_LANGUAGE: u32 = 2013;
 const HIT_SETTINGS: u32 = 2014;
+const QUICK_ACTION_COUNT: usize = 9; // back, forward, home, search, notifications, theme, reload, settings, overflow
 const HIT_GROUP_BASE: u32 = 5000;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
@@ -1160,11 +1161,16 @@ impl NativeShell {
 
     pub fn resize(&self, width_px: i32, height_px: i32, scale: f64) {
         let scale = scale.max(0.5);
-        {
+        let scale_changed = {
             let mut ui = lock(&self.context.ui);
+            let changed = (ui.scale - scale).abs() > 0.001;
             ui.width = width_px.max(1);
             ui.height = height_px.max(1);
             ui.scale = scale;
+            changed
+        };
+        if scale_changed {
+            atlas_icons::retain_sizes(&[px(20.0, scale), px(18.0, scale)]);
         }
         let toolbar_height = px(TOOLBAR_HEIGHT_LOGICAL, scale);
         unsafe {
@@ -3853,11 +3859,35 @@ unsafe fn stretch_bitmap(hdc: HDC, rect: &RECT, image: &BitmapImage, background:
         {
             return;
         }
+        let target_w = (rect.right - rect.left).max(1) as u32;
+        let target_h = (rect.bottom - rect.top).max(1) as u32;
         let bg_r = background.0 & 0xff;
         let bg_g = (background.0 >> 8) & 0xff;
         let bg_b = (background.0 >> 16) & 0xff;
-        let mut pixels = Vec::with_capacity(image.rgba.len());
-        for pixel in image.rgba.chunks_exact(4) {
+        // Resize in Rust with Lanczos to the exact physical target first,
+        // then flatten alpha against the current shell surface. Stretching
+        // the full 128px source inside GDI at 20px made avatars look blocky
+        // and allocated a background-flattened copy of the full source on
+        // every repaint.
+        let resized;
+        let source_pixels: &[u8] = if image.width != target_w || image.height != target_h {
+            let Some(source) =
+                image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+            else {
+                return;
+            };
+            resized = image::imageops::resize(
+                &source,
+                target_w,
+                target_h,
+                image::imageops::FilterType::Lanczos3,
+            );
+            resized.as_raw()
+        } else {
+            &image.rgba
+        };
+        let mut pixels = Vec::with_capacity((target_w * target_h * 4) as usize);
+        for pixel in source_pixels.chunks_exact(4) {
             let alpha = pixel[3] as u32;
             let inverse = 255 - alpha;
             let red = (pixel[0] as u32 * alpha + bg_r * inverse + 127) / 255;
@@ -3868,8 +3898,8 @@ unsafe fn stretch_bitmap(hdc: HDC, rect: &RECT, image: &BitmapImage, background:
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: image.width as i32,
-                biHeight: -(image.height as i32),
+                biWidth: target_w as i32,
+                biHeight: -(target_h as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -3877,7 +3907,6 @@ unsafe fn stretch_bitmap(hdc: HDC, rect: &RECT, image: &BitmapImage, background:
             },
             bmiColors: [Default::default()],
         };
-        let _ = SetStretchBltMode(hdc, HALFTONE);
         let _ = StretchDIBits(
             hdc,
             rect.left,
@@ -3886,8 +3915,8 @@ unsafe fn stretch_bitmap(hdc: HDC, rect: &RECT, image: &BitmapImage, background:
             rect.bottom - rect.top,
             0,
             0,
-            image.width as i32,
-            image.height as i32,
+            target_w as i32,
+            target_h as i32,
             Some(pixels.as_ptr().cast()),
             &info,
             DIB_RGB_COLORS,
@@ -4075,7 +4104,7 @@ unsafe fn draw_chrome(
         let inner_gap = px(6.0, scale);
         let profile_width = profile_pad * 2 + avatar_size + inner_gap + label_width;
         let action_gap = tiny_gap;
-        let action_count = 8; // back, forward, home, search, notifications, theme, refresh, overflow
+        let action_count = QUICK_ACTION_COUNT as i32;
         let actions_width = action_count * (button_size + action_gap) + profile_width;
         let window_control_width = px(40.0, scale);
         let window_controls_width = window_control_width * 3;
@@ -4358,57 +4387,6 @@ unsafe fn draw_chrome(
             });
         }
         let button_top = ((height - button_size) / 2).max(0);
-        let page_action_left_limit = if x + plus_size <= strip_right || model.tabs.is_empty() {
-            x + plus_size + px(8.0, scale)
-        } else {
-            x + px(8.0, scale)
-        };
-        let mut page_action_cursor = strip_right;
-        for (index, page_action) in model.status.actions.iter().enumerate().rev() {
-            if page_action_cursor - page_action_left_limit < px(64.0, scale) {
-                break;
-            }
-            let label_width = text_width(hdc, &page_action.label, fonts.regular);
-            let width = (label_width + px(20.0, scale)).clamp(px(44.0, scale), px(170.0, scale));
-            let left = page_action_cursor - width;
-            if left < page_action_left_limit {
-                break;
-            }
-            let rect = RECT {
-                left,
-                top: button_top,
-                right: page_action_cursor,
-                bottom: button_top + button_size,
-            };
-            if page_action.primary {
-                rounded_fill(hdc, &rect, tab_radius, palette.ink);
-                text(
-                    hdc,
-                    &page_action.label,
-                    &rect,
-                    fonts.regular,
-                    palette.paper,
-                    centered,
-                );
-            } else {
-                rounded_fill(hdc, &rect, tab_radius, palette.hover);
-                rounded_stroke(hdc, &rect, tab_radius, palette.line, px(1.0, scale).max(1));
-                text(
-                    hdc,
-                    &page_action.label,
-                    &rect,
-                    fonts.regular,
-                    palette.ink,
-                    centered,
-                );
-            }
-            hits.push(HitRegion {
-                id: 7000 + index as u32,
-                rect,
-                action: ShellAction::InvokePageAction(page_action.id.clone()),
-            });
-            page_action_cursor = left - px(6.0, scale);
-        }
         let mut action_x = group_left;
         let quick = [
             (HIT_BACK, AtlasIcon::Back, ShellAction::Back),
@@ -4468,7 +4446,7 @@ unsafe fn draw_chrome(
         let profile_rect = RECT {
             left: action_x,
             top: button_top,
-            right: (action_x + profile_width).min(content_right - px(2.0, scale)),
+            right: (action_x + profile_width).min(content_right - px(8.0, scale).max(pad)),
             bottom: button_top + button_size,
         };
         if hovered == Some(HIT_PROFILE) {
@@ -4888,6 +4866,53 @@ mod tests {
             }
         )));
         assert!(menu_result(ID_ACTIVE_DETACH_TAB).is_none());
+    }
+
+    #[test]
+    fn topbar_reserves_room_for_all_quick_actions_before_profile_divider() {
+        assert_eq!(QUICK_ACTION_COUNT, 9);
+        for scale in [1.0_f64, 1.25, 1.5, 2.0] {
+            let pad = px(10.0, scale);
+            let tiny_gap = px(2.0, scale);
+            let button_size = px(28.0, scale);
+            let profile_width =
+                px(8.0, scale) * 2 + px(20.0, scale) + px(6.0, scale) + px(112.0, scale);
+            let actions_width =
+                QUICK_ACTION_COUNT as i32 * (button_size + tiny_gap) + profile_width;
+            let width = px(1280.0, scale);
+            let controls_left = width - px(40.0, scale) * 3;
+            let content_right = controls_left.max(pad);
+            let group_left = (content_right - pad - actions_width).max(pad);
+            let profile_left = group_left + QUICK_ACTION_COUNT as i32 * (button_size + tiny_gap);
+            let profile_right =
+                (profile_left + profile_width).min(content_right - px(8.0, scale).max(pad));
+            assert!(
+                group_left > pad,
+                "quick actions must not clamp at scale {scale}"
+            );
+            assert!(
+                profile_left + profile_width <= content_right - pad,
+                "profile content must fit before the divider at scale {scale}: left={profile_left}, width={profile_width}, content_right={content_right}, pad={pad}"
+            );
+            assert!(
+                profile_right + px(8.0, scale).max(pad) <= controls_left,
+                "profile must keep a clean gap before window controls at scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_topbar_rejects_page_body_action_pills() {
+        let source = include_str!("native_shell.rs");
+        let painter = source
+            .split("unsafe fn draw_chrome(")
+            .nth(1)
+            .unwrap_or(source);
+        let page_actions = ["model.status", "actions", "iter"].join(".");
+        let page_cursor = ["page_action", "cursor"].join("_");
+        assert!(!painter.contains(&page_actions));
+        assert!(!painter.contains(&page_cursor));
+        assert!(!painter.contains("InvokePageAction"));
     }
 
     #[test]

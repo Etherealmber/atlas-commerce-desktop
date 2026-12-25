@@ -172,7 +172,8 @@
       keepalive: true,
     }).catch(() => {});
   }, true);
-  window.setInterval(report, 1000);
+  const reportTimer = window.setInterval(report, 1000);
+  window.addEventListener("pagehide", () => window.clearInterval(reportTimer), { once: true });
   try {
     new MutationObserver(report).observe(document.documentElement, {
       attributes: true,

@@ -24,6 +24,10 @@ html.atlas-native-sidebar body #root .layout > .ac-main-column {
 }
 html.atlas-native-sidebar body #root .mobile-nav-toggle {
   display: none !important;
+}
+html.atlas-native-sidebar body #root .ac-desktop-top-row:not(#native-topbar-a):not(#native-topbar-b),
+html.atlas-native-sidebar body #root .ac-desktop-dock:not(#native-dock-a):not(#native-dock-b) {
+  display: none !important;
 }`;
       document.head.appendChild(style);
     };

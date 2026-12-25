@@ -68,7 +68,7 @@ use wry::{WebContext, WebViewBuilder};
 /// Preload API injected into the local document. Passwords are passed through
 /// the local custom-scheme request only; responses never carry a token.
 #[cfg(target_os = "windows")]
-const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --enable-zero-copy";
+const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-translate --disable-extensions --disable-domain-reliability --disable-client-side-phishing-detection --metrics-recording-only --no-first-run --renderer-process-limit=1 --js-flags=--max-old-space-size=256";
 
 #[cfg(target_os = "windows")]
 fn enforce_per_monitor_v2_dpi_awareness() {
@@ -352,8 +352,8 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
         && window.__atlasDesktopHost?.nativeShell === true
         && root.classList.contains("atlas-native-shell")
         && root.getAttribute("data-atlas-native-shell") === "true"
-        && getComputedStyle(dock).display !== "none";
-    }, 5000, "web_floating_topbar_under_native_shell");
+        && getComputedStyle(dock).display === "none";
+    }, 5000, "web_floating_topbar_hidden_under_native_shell");
     const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
     if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
     const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
@@ -1944,6 +1944,8 @@ mod tests {
         assert!(AVATAR_SCRIPT.contains("setInterval(sync, 1500)"));
         assert!(SIDEBAR_SCRIPT.contains("atlas-native-sidebar"));
         assert!(SIDEBAR_SCRIPT.contains("grid-template-columns: minmax(0, 1fr)"));
+        assert!(SIDEBAR_SCRIPT.contains(".ac-desktop-dock"));
+        assert!(SIDEBAR_SCRIPT.contains(".ac-desktop-top-row"));
     }
 
     #[test]
@@ -2146,5 +2148,9 @@ mod tests {
         assert!(shell.contains("atlas_icons::draw_icon"));
         assert!(shell.contains("ID_ACTIVE_DETACH_TAB"));
         assert!(shell.contains("ID_TAB_DETACH"));
+        assert!(native.contains("--renderer-process-limit=1"));
+        assert!(native.contains("--max-old-space-size=256"));
+        assert!(native.contains("BackForwardCache"));
+        assert!(!GPU_BROWSER_ARGS.contains("--enable-zero-copy"));
     }
 }

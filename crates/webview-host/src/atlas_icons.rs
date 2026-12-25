@@ -166,16 +166,24 @@ struct CachedIcon {
     hbitmap: isize,
     size: i32,
     color: u32,
+    last_used: u64,
 }
 
 // GDI HBITMAPs are only consumed on the main UI thread; the cache is guarded.
 unsafe impl Send for CachedIcon {}
 
-type IconCache = Mutex<HashMap<(AtlasIcon, i32, u32), CachedIcon>>;
+#[derive(Default)]
+struct IconCacheState {
+    entries: HashMap<(AtlasIcon, i32, u32), CachedIcon>,
+    clock: u64,
+}
+
+type IconCache = Mutex<IconCacheState>;
+const ICON_CACHE_CAPACITY: usize = 96;
 
 fn cache() -> &'static IconCache {
     static CACHE: OnceLock<IconCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| Mutex::new(IconCacheState::default()))
 }
 
 fn svg_source(icon: AtlasIcon, size: i32, color_rgb: u32) -> String {
@@ -246,32 +254,63 @@ unsafe fn render_bitmap(icon: AtlasIcon, size: i32, color_rgb: u32) -> Option<is
 
 unsafe fn bitmap_for(icon: AtlasIcon, size: i32, color_rgb: u32) -> Option<CachedIcon> {
     let key = (icon, size.max(1), color_rgb);
-    if let Ok(map) = cache().lock()
-        && let Some(entry) = map.get(&key)
-    {
-        return Some(CachedIcon {
-            hbitmap: entry.hbitmap,
-            size: entry.size,
-            color: entry.color,
-        });
+    if let Ok(mut cache) = cache().lock() {
+        cache.clock = cache.clock.wrapping_add(1);
+        let tick = cache.clock;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.last_used = tick;
+            return Some(CachedIcon {
+                hbitmap: entry.hbitmap,
+                size: entry.size,
+                color: entry.color,
+                last_used: tick,
+            });
+        }
     }
     let hbitmap = unsafe { render_bitmap(icon, key.1, color_rgb) }?;
-    let entry = CachedIcon {
+    if let Ok(mut cache) = cache().lock() {
+        cache.clock = cache.clock.wrapping_add(1);
+        let tick = cache.clock;
+        if let Some(existing) = cache.entries.get(&key) {
+            // Another paint populated the same key while we rendered.
+            let _ = unsafe { DeleteObject(HGDIOBJ(hbitmap as *mut _)) };
+            return Some(CachedIcon {
+                hbitmap: existing.hbitmap,
+                size: existing.size,
+                color: existing.color,
+                last_used: tick,
+            });
+        }
+        while cache.entries.len() >= ICON_CACHE_CAPACITY
+            && let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| *key)
+            && let Some(evicted) = cache.entries.remove(&oldest)
+        {
+            let _ = unsafe { DeleteObject(HGDIOBJ(evicted.hbitmap as *mut _)) };
+        }
+        let entry = CachedIcon {
+            hbitmap,
+            size: key.1,
+            color: color_rgb,
+            last_used: tick,
+        };
+        cache.entries.insert(key, entry);
+        return Some(CachedIcon {
+            hbitmap,
+            size: key.1,
+            color: color_rgb,
+            last_used: tick,
+        });
+    }
+    Some(CachedIcon {
         hbitmap,
         size: key.1,
         color: color_rgb,
-    };
-    if let Ok(mut map) = cache().lock() {
-        map.insert(
-            key,
-            CachedIcon {
-                hbitmap,
-                size: entry.size,
-                color: entry.color,
-            },
-        );
-    }
-    Some(entry)
+        last_used: 0,
+    })
 }
 
 /// Draws a cached SVG raster onto a GDI device context using AlphaBlend.
@@ -311,13 +350,38 @@ pub unsafe fn draw_icon(
 }
 
 pub fn clear_cache() {
-    if let Ok(mut map) = cache().lock() {
-        for (_, entry) in map.drain() {
+    if let Ok(mut cache) = cache().lock() {
+        cache.clock = 0;
+        for (_, entry) in cache.entries.drain() {
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(entry.hbitmap as *mut _));
             }
         }
     }
+}
+
+/// Drop cached icon surfaces that do not match the current physical DPI sizes.
+pub fn retain_sizes(allowed: &[i32]) {
+    if let Ok(mut cache) = cache().lock() {
+        let stale: Vec<_> = cache
+            .entries
+            .keys()
+            .filter(|(_, size, _)| !allowed.contains(size))
+            .copied()
+            .collect();
+        for key in stale {
+            if let Some(entry) = cache.entries.remove(&key) {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(entry.hbitmap as *mut _));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn cache_len() -> usize {
+    cache().lock().map(|cache| cache.entries.len()).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -372,6 +436,40 @@ mod tests {
                 );
                 assert!(pixmap.data().chunks_exact(4).any(|pixel| pixel[3] > 0));
             }
+        }
+    }
+
+    #[test]
+    fn icon_cache_is_bounded_lru_and_prunes_old_dpi_sizes() {
+        unsafe {
+            clear_cache();
+            for index in 0..(ICON_CACHE_CAPACITY + 12) {
+                let _ = bitmap_for(AtlasIcon::Dashboard, 16, 0x100000 + index as u32);
+            }
+            assert_eq!(cache_len(), ICON_CACHE_CAPACITY);
+            let oldest_evicted = cache()
+                .lock()
+                .map(|cache| {
+                    !cache
+                        .entries
+                        .contains_key(&(AtlasIcon::Dashboard, 16, 0x100000))
+                })
+                .unwrap_or(false);
+            assert!(oldest_evicted);
+            let _ = bitmap_for(AtlasIcon::Products, 24, 0x0f172a);
+            retain_sizes(&[24]);
+            let only_current = cache()
+                .lock()
+                .map(|cache| {
+                    cache.entries.len() == 1
+                        && cache
+                            .entries
+                            .contains_key(&(AtlasIcon::Products, 24, 0x0f172a))
+                })
+                .unwrap_or(false);
+            assert!(only_current);
+            clear_cache();
+            assert_eq!(cache_len(), 0);
         }
     }
 }

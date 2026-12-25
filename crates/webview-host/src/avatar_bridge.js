@@ -93,7 +93,8 @@
   };
 
   sync();
-  window.setInterval(sync, 1500);
+  const avatarTimer = window.setInterval(sync, 1500);
+  window.addEventListener("pagehide", () => window.clearInterval(avatarTimer), { once: true });
   window.addEventListener("atlas-profile-changed", sync);
   window.addEventListener("atlas-avatar-changed", sync);
   document.addEventListener("visibilitychange", () => {
