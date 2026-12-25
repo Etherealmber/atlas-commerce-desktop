@@ -9,6 +9,8 @@
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
 use std::sync::mpsc;
@@ -20,14 +22,18 @@ use crate::bridge::{
 use crate::desktop_settings::{DesktopSettings, DesktopSettingsCommand};
 #[cfg(target_os = "windows")]
 use crate::native_shell::{
-    NativeShell, ShellAction, ShellEvent, ShellMenuResult, ShellModel, ShellStatus,
-    TOOLBAR_HEIGHT_LOGICAL,
+    NativeShell, NotificationTone, ShellAction, ShellEvent, ShellMenuResult, ShellModel,
+    ShellNotification, ShellNotifications, ShellStatus, TOOLBAR_HEIGHT_LOGICAL,
 };
+#[cfg(target_os = "windows")]
+use atlas_api::models::{Alert, NavBadges};
 use atlas_core::desktop_ipc_contract::{Response, SessionState, parse_request};
 use atlas_core::web_dist::{API_PROXY_PATH, IPC_PATH, WebBundle, WebBundleError};
 #[cfg(target_os = "windows")]
 use atlas_ui::tray::{TrayCommand, TrayHandle};
 use tao::event::{Event, WindowEvent};
+#[cfg(target_os = "windows")]
+use tao::event_loop::EventLoopProxy;
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::run_return::EventLoopExtRunReturn;
 #[cfg(target_os = "windows")]
@@ -502,6 +508,207 @@ const SHELL_STATE_PATH: &str = "/__atlas/shell-state";
 const SHELL_SHORTCUT_PATH: &str = "/__atlas/shell-shortcut";
 const SHELL_AVATAR_PATH: &str = "/__atlas/shell-avatar";
 
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct NotificationFetchState {
+    pending: usize,
+    badges: Option<NavBadges>,
+    alerts: Option<Vec<Alert>>,
+    badges_ok: bool,
+    alerts_ok: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn proxy_data_value(reply: &ApiProxyReply) -> Option<serde_json::Value> {
+    if reply.status != 200 {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&reply.body).ok()?;
+    if value.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+        return None;
+    }
+    match value.get_mut("data") {
+        Some(data) => Some(data.take()),
+        None => Some(value),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn build_notifications(
+    badges: Option<NavBadges>,
+    alerts: Option<Vec<Alert>>,
+    available: bool,
+) -> ShellNotifications {
+    if !available {
+        return ShellNotifications {
+            total: 0,
+            available: false,
+            items: vec![ShellNotification {
+                title: "Notifications indisponibles".to_owned(),
+                subtitle: "Vérifiez votre connexion puis réessayez.".to_owned(),
+                href: None,
+                glyph: "\u{E7BA}",
+                tone: NotificationTone::Neutral,
+            }],
+        };
+    }
+    let badges = badges.unwrap_or_default();
+    let count = |value: i64| value.max(0) as usize;
+    let plural = |value: usize| if value > 1 { "s" } else { "" };
+    let actions = count(badges.actions_pending);
+    let low = count(badges.products_low);
+    let unpaid = count(badges.invoices_unpaid);
+    let pay_due = count(badges.employees_pay_due);
+    let mut covered = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    if actions > 0 {
+        covered.insert("mobile_actions");
+        items.push(ShellNotification {
+            title: "Actions mobile".to_owned(),
+            subtitle: format!("{actions} demande{} en attente", plural(actions)),
+            href: Some("/actions".to_owned()),
+            glyph: "\u{E8EA}",
+            tone: NotificationTone::Warning,
+        });
+    }
+    if low > 0 {
+        covered.insert("low_stock");
+        items.push(ShellNotification {
+            title: "Stock bas".to_owned(),
+            subtitle: format!("{low} article{} sous le seuil", plural(low)),
+            href: Some("/products".to_owned()),
+            glyph: "\u{E7B8}",
+            tone: NotificationTone::Danger,
+        });
+    }
+    if unpaid > 0 {
+        covered.insert("unpaid_invoices");
+        items.push(ShellNotification {
+            title: "Factures impayées".to_owned(),
+            subtitle: format!("{unpaid} facture{} à encaisser", plural(unpaid)),
+            href: Some("/invoices".to_owned()),
+            glyph: "\u{E8A5}",
+            tone: NotificationTone::Danger,
+        });
+    }
+    if pay_due > 0 {
+        covered.insert("pay_due");
+        items.push(ShellNotification {
+            title: "Paies dues".to_owned(),
+            subtitle: format!("{pay_due} employé(s)"),
+            href: Some("/employees".to_owned()),
+            glyph: "\u{E716}",
+            tone: NotificationTone::Warning,
+        });
+    }
+    let extras: Vec<Alert> = alerts
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|alert| !covered.contains(alert.kind.to_lowercase().as_str()))
+        .take(6)
+        .collect();
+    let extra_count = extras.len();
+    for alert in extras {
+        let tone = match alert.severity.as_deref().unwrap_or_default() {
+            "high" | "danger" | "critical" => NotificationTone::Danger,
+            "medium" | "warning" => NotificationTone::Warning,
+            _ => NotificationTone::Neutral,
+        };
+        items.push(ShellNotification {
+            title: if alert.label.trim().is_empty() {
+                "Alerte".to_owned()
+            } else {
+                alert.label
+            },
+            subtitle: if alert.kind.trim().is_empty() {
+                "alerte".to_owned()
+            } else {
+                alert.kind.replace('_', " ")
+            },
+            href: alert
+                .href
+                .filter(|href| href.starts_with('/') && !href.starts_with("//")),
+            glyph: "\u{E7ED}",
+            tone,
+        });
+    }
+    let total = actions + low + unpaid + pay_due + extra_count;
+    if items.is_empty() {
+        items.push(ShellNotification {
+            title: "Tout est à jour".to_owned(),
+            subtitle: "Aucune alerte ou demande en attente.".to_owned(),
+            href: None,
+            glyph: "\u{E73E}",
+            tone: NotificationTone::Neutral,
+        });
+    }
+    ShellNotifications {
+        total,
+        available: true,
+        items,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn request_notification_snapshot(
+    proxy: &ApiProxyDispatcher,
+    shell_tx: &mpsc::Sender<ShellEvent>,
+    wake: &EventLoopProxy<()>,
+    state: &Arc<Mutex<NotificationFetchState>>,
+) {
+    {
+        let mut state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pending > 0 {
+            return;
+        }
+        *state = NotificationFetchState {
+            pending: 2,
+            ..Default::default()
+        };
+    }
+    for (is_badges, path) in [(true, "/api/nav-badges"), (false, "/api/alerts")] {
+        let state = Arc::clone(state);
+        let tx = shell_tx.clone();
+        let wake = wake.clone();
+        proxy.dispatch(
+            ApiProxyCall {
+                path: path.to_owned(),
+                method: "GET".to_owned(),
+                headers: vec![("accept".to_owned(), "application/json".to_owned())],
+                body: None,
+            },
+            move |reply| {
+                let value = proxy_data_value(&reply);
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if is_badges {
+                    state.badges = value.and_then(|value| serde_json::from_value(value).ok());
+                    state.badges_ok = state.badges.is_some();
+                } else {
+                    state.alerts = value.and_then(|value| serde_json::from_value(value).ok());
+                    state.alerts_ok = state.alerts.is_some();
+                }
+                state.pending = state.pending.saturating_sub(1);
+                if state.pending > 0 {
+                    return;
+                }
+                let available = state.badges_ok && state.alerts_ok;
+                let badges = state.badges.take();
+                let alerts = state.alerts.take();
+                *state = NotificationFetchState::default();
+                drop(state);
+                let _ = tx.send(ShellEvent::Notifications(build_notifications(
+                    badges, alerts, available,
+                )));
+                let _ = wake.send_event(());
+            },
+        );
+    }
+}
+
 fn startup_path(authenticated: bool) -> &'static str {
     if authenticated {
         "/dashboard"
@@ -802,18 +1009,10 @@ fn handle_native_action(
             let _ =
                 webview.evaluate_script("window.dispatchEvent(new Event('atlas-search-open'));");
         }
-        ShellAction::Notifications => {
-            let _ = webview.evaluate_script(
-                r#"(() => {
-  const dock = document.querySelector('.ac-desktop-dock');
-  const visible = dock && getComputedStyle(dock).display !== 'none' && getComputedStyle(dock).visibility !== 'hidden';
-  if (visible) {
-    document.querySelector('.ac-desktop-dock .ac-topbar-bell')?.click();
-    return;
-  }
-  window.dispatchEvent(new Event('atlas-native-open-notifications'));
-})();"#,
-            );
+        ShellAction::Notifications | ShellAction::OpenNotifications => {
+            if let Some(result) = shell.open_notifications_menu() {
+                handle_native_menu(result, webview, shell);
+            }
         }
         ShellAction::OpenOverflow => {
             if let Some(result) = shell.open_overflow_menu() {
@@ -900,6 +1099,8 @@ pub fn run_with_bridge(
         .unwrap_or_else(|_| r#"{"state":"anonymous"}"#.to_owned());
     let ipc = IpcDispatcher::spawn(Arc::clone(&bridge), IPC_REQUEST_TIMEOUT);
     let api_proxy = ApiProxyDispatcher::spawn(bridge, IPC_REQUEST_TIMEOUT);
+    #[cfg(target_os = "windows")]
+    let notifications_proxy = api_proxy.clone();
     let exit_requested = Arc::new(AtomicBool::new(false));
     let settings_path = if smoke_test {
         let path = std::env::temp_dir().join(format!(
@@ -947,6 +1148,10 @@ pub fn run_with_bridge(
     let (shell_tx, shell_rx) = mpsc::channel::<ShellEvent>();
     #[cfg(target_os = "windows")]
     let shell_tx_for_protocol = shell_tx.clone();
+    #[cfg(target_os = "windows")]
+    let notifications_tx = shell_tx_for_protocol.clone();
+    #[cfg(target_os = "windows")]
+    let notifications_wake = loop_proxy.clone();
     #[cfg(target_os = "windows")]
     let native_shell = {
         let initial_model = ShellModel::new(ShellStatus {
@@ -1330,6 +1535,11 @@ pub fn run_with_bridge(
     #[cfg(not(target_os = "windows"))]
     let _webview_keepalive = &webview;
 
+    #[cfg(target_os = "windows")]
+    let notifications_fetch = Arc::new(Mutex::new(NotificationFetchState::default()));
+    #[cfg(target_os = "windows")]
+    let mut notifications_open_after_fetch = false;
+
     let smoke_ok_for_loop = Arc::clone(&smoke_ok);
     let exit_requested_for_loop = Arc::clone(&exit_requested);
     event_loop.run_return(move |event, _, control_flow| {
@@ -1368,6 +1578,17 @@ pub fn run_with_bridge(
         }
         #[cfg(target_os = "windows")]
         while let Ok(shell_event) = shell_rx.try_recv() {
+            #[cfg(target_os = "windows")]
+            if matches!(&shell_event, ShellEvent::Action(ShellAction::Notifications)) {
+                notifications_open_after_fetch = true;
+                request_notification_snapshot(
+                    &notifications_proxy,
+                    &notifications_tx,
+                    &notifications_wake,
+                    &notifications_fetch,
+                );
+                continue;
+            }
             match shell_event {
                 ShellEvent::Status(status) => {
                     let was_visible = native_shell.visible();
@@ -1407,6 +1628,16 @@ pub fn run_with_bridge(
                 }
                 ShellEvent::Avatar(bytes) => {
                     native_shell.set_avatar(bytes);
+                }
+                ShellEvent::Notifications(notifications) => {
+                    native_shell.set_notifications(notifications);
+                    if notifications_open_after_fetch {
+                        notifications_open_after_fetch = false;
+                        if let Some(result) = native_shell.open_notifications_menu() {
+                            handle_native_menu(result, &webview, &native_shell);
+                            sync_webview_layout(&webview, &native_shell, &window);
+                        }
+                    }
                 }
             }
         }
@@ -1610,5 +1841,55 @@ mod tests {
         });
         let value: serde_json::Value = serde_json::from_slice(text.body()).unwrap();
         assert_eq!(value["body"], "plain text");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn native_notifications_mirror_badges_and_keep_extra_alerts() {
+        let badges = NavBadges {
+            actions_pending: 1,
+            products_low: 1,
+            invoices_unpaid: 1,
+            ..Default::default()
+        };
+        let alerts = vec![
+            Alert {
+                kind: "mobile_actions".to_owned(),
+                label: "Duplicate covered alert".to_owned(),
+                ..Default::default()
+            },
+            Alert {
+                kind: "cheque_due".to_owned(),
+                label: "Chèque à échéance".to_owned(),
+                severity: Some("high".to_owned()),
+                href: Some("/invoices".to_owned()),
+                count: Some(1),
+            },
+        ];
+        let snapshot = build_notifications(Some(badges), Some(alerts), true);
+        assert_eq!(snapshot.total, 4);
+        assert!(snapshot.available);
+        assert_eq!(snapshot.items.len(), 4);
+        assert_eq!(snapshot.items[0].title, "Actions mobile");
+        assert_eq!(snapshot.items[0].subtitle, "1 demande en attente");
+        assert_eq!(snapshot.items[1].title, "Stock bas");
+        assert_eq!(snapshot.items[2].title, "Factures impayées");
+        assert_eq!(snapshot.items[3].title, "Chèque à échéance");
+        assert_eq!(snapshot.items[3].href.as_deref(), Some("/invoices"));
+        assert_eq!(snapshot.items[3].tone, NotificationTone::Danger);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn native_notifications_have_up_to_date_and_retry_states() {
+        let up_to_date = build_notifications(Some(NavBadges::default()), Some(Vec::new()), true);
+        assert!(up_to_date.available);
+        assert_eq!(up_to_date.total, 0);
+        assert_eq!(up_to_date.items[0].title, "Tout est à jour");
+
+        let unavailable = build_notifications(None, None, false);
+        assert!(!unavailable.available);
+        assert_eq!(unavailable.items[0].title, "Notifications indisponibles");
+        assert!(unavailable.items[0].href.is_none());
     }
 }
