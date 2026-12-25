@@ -30,9 +30,13 @@ fastframe-update.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
+resvg = { version = "0.50", default-features = false }
+tiny-skia = "0.12"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_HiDpi",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

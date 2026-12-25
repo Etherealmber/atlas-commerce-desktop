@@ -51,6 +51,10 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 #[cfg(target_os = "windows")]
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+#[cfg(target_os = "windows")]
 use wry::Rect;
 #[cfg(target_os = "windows")]
 use wry::WebViewBuilderExtWindows;
@@ -65,6 +69,14 @@ use wry::{WebContext, WebViewBuilder};
 /// the local custom-scheme request only; responses never carry a token.
 #[cfg(target_os = "windows")]
 const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --enable-zero-copy";
+
+#[cfg(target_os = "windows")]
+fn enforce_per_monitor_v2_dpi_awareness() {
+    // Must run before tao creates any HWND or WebView2 controller. Tao also
+    // requests V2 during EventLoop::new; doing it explicitly here keeps the
+    // process contract independent of tao's internal first-call order.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
 
 pub const BRIDGE_INIT_SCRIPT: &str = r#"
 (() => {
@@ -993,6 +1005,52 @@ fn copy_text_to_clipboard(text: &str) {
 }
 
 #[cfg(target_os = "windows")]
+fn spawn_detached_window(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err("detached tab route must be local".to_owned());
+    }
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let depth = std::env::var("ATLAS_DETACHED_DEPTH")
+        .ok()
+        .and_then(|value| value.parse::<u8>().ok())
+        .unwrap_or(0);
+    if depth >= 1 {
+        return Err("detached window already reached the supported window depth".to_owned());
+    }
+    std::process::Command::new(executable)
+        .arg("--detached-window")
+        .arg(path)
+        .env("ATLAS_DETACHED_DEPTH", (depth + 1).to_string())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn detach_tab_window(webview: &wry::WebView, shell: &NativeShell, index: usize) {
+    if std::env::var("ATLAS_DETACHED_DEPTH")
+        .ok()
+        .and_then(|value| value.parse::<u8>().ok())
+        .unwrap_or(0)
+        >= 1
+    {
+        log::info!("Detached windows do not spawn further detached windows");
+        return;
+    }
+    if let Some((detached_path, next_path)) = shell.detach_tab(index) {
+        match spawn_detached_window(&detached_path) {
+            Ok(()) => log::info!("Opened a detached Atlas window for the selected tab"),
+            Err(error) => {
+                log::warn!("Unable to open detached Atlas window: {error}");
+            }
+        }
+        if let Some(path) = next_path {
+            navigate_webview(webview, &path);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &NativeShell) {
     match result {
         ShellMenuResult::NewTab => {
@@ -1037,6 +1095,7 @@ fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &N
         ShellMenuResult::DissolveGroup { group } => {
             shell.dissolve_group(group);
         }
+        ShellMenuResult::DetachTab(index) => detach_tab_window(webview, shell, index),
     }
 }
 
@@ -1108,6 +1167,7 @@ fn handle_native_action(
             let id = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_owned());
             let _ = webview.evaluate_script(&format!("window.__atlasInvokePageAction?.({id});"));
         }
+        ShellAction::DetachTab(index) => detach_tab_window(webview, shell, index),
         ShellAction::OpenLanguages => {
             if let Some(result) = shell.open_language_menu(ShellAction::OpenLanguages) {
                 handle_native_menu(result, webview, shell);
@@ -1175,6 +1235,12 @@ pub fn run_with_bridge(
 ) -> Result<(), String> {
     let bundle = Arc::new(WebBundle::open(dist).map_err(|error| error.to_string())?);
     let bootstrap_projection = bridge.session_projection();
+    let detached_path = std::env::var("ATLAS_DETACHED_PATH").ok().filter(|path| {
+        path.starts_with('/')
+            && !path.starts_with("//")
+            && !path.starts_with("/login")
+            && path.len() <= 1024
+    });
     let (initial_path, _initial_name, _initial_role, _initial_authenticated) =
         match &bootstrap_projection {
             SessionState::Authenticated {
@@ -1183,7 +1249,9 @@ pub fn run_with_bridge(
                 display_name,
                 ..
             } => (
-                startup_path(true).to_owned(),
+                detached_path
+                    .clone()
+                    .unwrap_or_else(|| startup_path(true).to_owned()),
                 if display_name.trim().is_empty() {
                     username.clone()
                 } else {
@@ -1216,6 +1284,8 @@ pub fn run_with_bridge(
     } else {
         atlas_core::AppPaths::discover().settings_file()
     };
+    #[cfg(target_os = "windows")]
+    enforce_per_monitor_v2_dpi_awareness();
     let mut event_loop: EventLoop<()> = EventLoop::new();
     let loop_proxy = event_loop.create_proxy();
     let wake_proxy = loop_proxy.clone();
@@ -1228,7 +1298,7 @@ pub fn run_with_bridge(
         })),
     ));
     #[cfg(target_os = "windows")]
-    let mut tray = if smoke_test {
+    let mut tray = if smoke_test || std::env::var_os("ATLAS_DETACHED_PATH").is_some() {
         None
     } else {
         let tray_wake = loop_proxy.clone();
@@ -2056,5 +2126,25 @@ mod tests {
         assert!(!unavailable.available);
         assert_eq!(unavailable.items[0].title, "Notifications indisponibles");
         assert!(unavailable.items[0].href.is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_shell_has_dpi_svg_tooltips_and_tearoff_contracts() {
+        let native = include_str!("native.rs");
+        let shell = include_str!("native_shell.rs");
+        let app_main = include_str!("../../app/src/main.rs");
+        assert!(native.contains("SetProcessDpiAwarenessContext"));
+        assert!(native.contains("DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2"));
+        assert!(native.contains("spawn_detached_window"));
+        assert!(native.contains("--detached-window"));
+        assert!(native.contains("ATLAS_DETACHED_DEPTH"));
+        assert!(app_main.contains("detached_window"));
+        assert!(shell.contains("WM_DPICHANGED_AFTERPARENT_MSG"));
+        assert!(shell.contains("show_pending_tooltip"));
+        assert!(shell.contains("DetachTab(drag.source)"));
+        assert!(shell.contains("atlas_icons::draw_icon"));
+        assert!(shell.contains("ID_ACTIVE_DETACH_TAB"));
+        assert!(shell.contains("ID_TAB_DETACH"));
     }
 }

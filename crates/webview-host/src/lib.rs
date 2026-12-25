@@ -48,6 +48,8 @@ pub mod bridge;
 pub mod desktop_settings;
 
 #[cfg(target_os = "windows")]
+pub mod atlas_icons;
+#[cfg(target_os = "windows")]
 pub mod native_shell;
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]

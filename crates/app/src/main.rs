@@ -41,6 +41,11 @@ struct Cli {
     #[arg(value_name = "LINK")]
     link: Option<String>,
 
+    /// Open a route in a detached Atlas window (used by tab tear-off; no
+    /// credentials or tokens are passed on the command line).
+    #[arg(long = "detached-window", value_name = "PATH", hide = true)]
+    detached_window: Option<String>,
+
     /// Start without a window, in the notification area. Used by the
     /// login item; mirrors `fastframe_autostart::START_HIDDEN`.
     #[arg(long = "start-hidden")]
@@ -139,31 +144,37 @@ fn main() -> eframe::Result<()> {
         Some(link) => format!("open-link:{link}"),
         None => "show".to_owned(),
     };
-    let _guard = match slot.claim(&request, move |request| {
-        if let Some(link) = request.strip_prefix("open-link:")
-            && let Ok(mut queue) = queue.lock()
-        {
-            queue.push(link.to_owned());
-        } else if request == "show"
-            && let Ok(mut queue) = queue.lock()
-        {
-            // Plain second launch: ask the running instance to unhide.
-            log::info!("Received request to show the running instance");
-            queue.push(atlas_ui::SHOW_REQUEST.to_owned());
-        }
-        // Always wake the running instance; it decides what the request means.
-        handler_waker.wake();
-        Some("ok".to_owned())
-    }) {
-        Claim::First(guard) => guard,
-        Claim::Running(_) | Claim::Declined | Claim::Unanswered => {
-            log::info!("Atlas Commerce Desktop is already running");
-            return Ok(());
-        }
-        _ => {
-            eprintln!("Unknown single-instance claim result; refusing to start");
-            std::process::exit(1);
-        }
+    let _guard = if cli.detached_window.is_some() {
+        None
+    } else {
+        Some(
+            match slot.claim(&request, move |request| {
+                if let Some(link) = request.strip_prefix("open-link:")
+                    && let Ok(mut queue) = queue.lock()
+                {
+                    queue.push(link.to_owned());
+                } else if request == "show"
+                    && let Ok(mut queue) = queue.lock()
+                {
+                    // Plain second launch: ask the running instance to unhide.
+                    log::info!("Received request to show the running instance");
+                    queue.push(atlas_ui::SHOW_REQUEST.to_owned());
+                }
+                // Always wake the running instance; it decides what the request means.
+                handler_waker.wake();
+                Some("ok".to_owned())
+            }) {
+                Claim::First(guard) => guard,
+                Claim::Running(_) | Claim::Declined | Claim::Unanswered => {
+                    log::info!("Atlas Commerce Desktop is already running");
+                    return Ok(());
+                }
+                _ => {
+                    eprintln!("Unknown single-instance claim result; refusing to start");
+                    std::process::exit(1);
+                }
+            },
+        )
     };
 
     // 3. Folders and logging.
@@ -263,6 +274,10 @@ fn main() -> eframe::Result<()> {
             log::warn!("{line}");
             eprintln!("{line}");
         } else if let Some(server) = https_server.as_deref() {
+            if let Some(path) = cli.detached_window.as_deref() {
+                // Route only; DesktopBridge reads the session from the OS vault.
+                unsafe { std::env::set_var("ATLAS_DETACHED_PATH", path) };
+            }
             match atlas_webview_host::bundled_web_dist_dir() {
                 Ok(dist) => {
                     log::info!("Startup: launching the default Wry WebView shell");
