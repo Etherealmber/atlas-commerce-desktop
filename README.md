@@ -123,7 +123,8 @@ palette, and native border widths scale with the monitor DPI.
 
 - **Windows only.** Linux and macOS builds are not supported for this prerelease. The legacy egui/Linux and macOS host code paths are not release targets.
 - The desktop build currently embeds the verified web-core release bundle. Fetching the bundle from GitHub at runtime is an architecture follow-up; it must not regress offline startup or signature/checksum verification.
-- Full native port of every web Settings section and native per-page action strip is tracked through the web-core contract; the current Settings page remains the authoritative web-core surface and opens through the native sidebar.
+- The native top bar surfaces route actions through the compatibility reader for `.top-page-actions`; the full `atlas-native-state`/`atlas-native-invoke` contract is still needed from the web core to remove DOM metadata extraction and expose conditional actions currently inside web menus.
+- Full native port of every web Settings section remains tracked through the web-core contract; the current Settings page is the single authoritative surface and opens through the native sidebar.
 - Local SQLite storage is an experimental device-only primitive; do not store credentials or production data in it. See [device-only status and threat model](docs/DEVICE-OFFLINE-STATUS.md).
 
 ## Security

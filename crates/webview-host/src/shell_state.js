@@ -3,6 +3,19 @@
 (() => {
   let last = "";
   let lastPath = "";
+  let pageActionEls = new Map();
+  window.__atlasInvokePageAction = (id) => {
+    try {
+      const api = window.__atlasNativeShell;
+      if (api && typeof api.invoke === "function") {
+        Promise.resolve(api.invoke(id)).catch(() => {});
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("atlas-native-invoke", { detail: { id } }));
+      const element = pageActionEls.get(id);
+      if (element && !element.disabled) element.click();
+    } catch { /* page action fallback is best effort */ }
+  };
   const dismissWebPopovers = () => {
     try {
       window.dispatchEvent(new Event("atlas-search-close"));
@@ -80,6 +93,20 @@
         seenPaths.add(path);
         nav.push({ path, label });
       }
+      const pageActions = [];
+      const actionEls = new Map();
+      for (const element of document.querySelectorAll(".top-page-actions button, .top-page-actions a")) {
+        if (!(element instanceof HTMLElement) || element.offsetParent === null) continue;
+        const label = (element.getAttribute("title") || element.getAttribute("aria-label") || element.textContent || "").replace(/\s+/g, " ").trim();
+        if (!label || label === "…" || label === "...") continue;
+        const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "action";
+        const id = `${currentPath}::${slug}::${pageActions.length}`;
+        const primary = element.classList.contains("primary") || /(^|\s)primary(\s|$)|Ajouter|Créer|Nouveau|Nouvelle|Exécuter/i.test(`${element.className} ${label}`);
+        actionEls.set(id, element);
+        pageActions.push({ id, label: label.slice(0, 60), primary });
+        if (pageActions.length >= 4) break;
+      }
+      pageActionEls = actionEls;
       const state = {
         path: currentPath,
         theme: root.getAttribute("data-theme") === "dark" ? "dark" : "light",
@@ -88,6 +115,7 @@
         username: (localStorage.getItem("stock_auth_user") || "").trim().slice(0, 120),
         lang,
         nav,
+        actions: pageActions,
         authenticated,
         prefs: readShellPrefs(),
       };
