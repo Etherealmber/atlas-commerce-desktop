@@ -215,7 +215,10 @@ mod tests {
     #[test]
     fn user_agent_is_short_and_non_browser() {
         let ua = DeviceIdentity::user_agent();
-        assert!(ua.len() < 40, "user agent must stay short: {ua:?}");
+        assert!(
+            ua.len() < 64,
+            "user agent must stay short (including prerelease tags): {ua:?}"
+        );
         let lower = ua.to_lowercase();
         for token in ["mozilla", "chrome/", "safari/", "firefox/", "edg/"] {
             assert!(
