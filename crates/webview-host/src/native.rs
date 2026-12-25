@@ -1104,6 +1104,10 @@ fn handle_native_action(
             let _ =
                 webview.evaluate_script("window.dispatchEvent(new Event('atlas-search-open'));");
         }
+        ShellAction::InvokePageAction(id) => {
+            let id = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_owned());
+            let _ = webview.evaluate_script(&format!("window.__atlasInvokePageAction?.({id});"));
+        }
         ShellAction::OpenLanguages => {
             if let Some(result) = shell.open_language_menu(ShellAction::OpenLanguages) {
                 handle_native_menu(result, webview, shell);
@@ -1262,6 +1266,7 @@ pub fn run_with_bridge(
             username: String::new(),
             lang: "fr".to_owned(),
             nav: Vec::new(),
+            actions: Vec::new(),
             authenticated: _initial_authenticated,
             prefs: Default::default(),
         });
@@ -1853,6 +1858,7 @@ mod tests {
         assert!(native.contains("fn menu_should_dismiss"));
         assert!(native.contains("ANTIALIASED_QUALITY"));
         assert!(native.contains("fn open_language_menu"));
+        assert!(native.contains("InvokePageAction"));
         assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-shortcut"));
         assert!(SHELL_STATE_SCRIPT.contains("__atlasDismissWebPopovers"));
         assert!(SHELL_STATE_SCRIPT.contains("atlas-search-close"));
@@ -1861,6 +1867,8 @@ mod tests {
         assert!(SHELL_STATE_SCRIPT.contains("username:"));
         assert!(SHELL_STATE_SCRIPT.contains("window.addEventListener(\"blur\""));
         assert!(SHELL_STATE_SCRIPT.contains("setInterval(report, 1000)"));
+        assert!(SHELL_STATE_SCRIPT.contains("__atlasInvokePageAction"));
+        assert!(SHELL_STATE_SCRIPT.contains(".top-page-actions button"));
         assert!(AVATAR_SCRIPT.contains("/__atlas/shell-avatar"));
         assert!(AVATAR_SCRIPT.contains("svg.ac-topbar-avatar"));
         assert!(AVATAR_SCRIPT.contains("setInterval(sync, 1500)"));
@@ -1885,6 +1893,7 @@ mod tests {
             username: "owner".to_owned(),
             lang: "fr".to_owned(),
             nav: Vec::new(),
+            actions: Vec::new(),
             authenticated,
             prefs: Default::default(),
         };

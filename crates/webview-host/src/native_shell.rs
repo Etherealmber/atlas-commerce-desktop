@@ -247,6 +247,8 @@ pub struct ShellStatus {
     #[serde(default)]
     pub nav: Vec<ShellNavItem>,
     #[serde(default)]
+    pub actions: Vec<ShellPageAction>,
+    #[serde(default)]
     pub authenticated: bool,
     #[serde(default)]
     pub prefs: ShellPreferences,
@@ -262,6 +264,7 @@ impl Default for ShellStatus {
             username: String::new(),
             lang: "fr".to_owned(),
             nav: Vec::new(),
+            actions: Vec::new(),
             authenticated: false,
             prefs: ShellPreferences::default(),
         }
@@ -290,6 +293,16 @@ pub struct ShellNavItem {
     pub path: String,
     #[serde(default)]
     pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShellPageAction {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -654,6 +667,7 @@ pub enum ShellAction {
     CloseActiveTab,
     SelectNextTab,
     SelectPreviousTab,
+    InvokePageAction(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3909,6 +3923,57 @@ unsafe fn draw_chrome(
             });
         }
         let button_top = ((height - button_size) / 2).max(0);
+        let page_action_left_limit = if x + plus_size <= strip_right || model.tabs.is_empty() {
+            x + plus_size + px(8.0, scale)
+        } else {
+            x + px(8.0, scale)
+        };
+        let mut page_action_cursor = strip_right;
+        for (index, page_action) in model.status.actions.iter().enumerate().rev() {
+            if page_action_cursor - page_action_left_limit < px(64.0, scale) {
+                break;
+            }
+            let label_width = text_width(hdc, &page_action.label, fonts.regular);
+            let width = (label_width + px(20.0, scale)).clamp(px(44.0, scale), px(170.0, scale));
+            let left = page_action_cursor - width;
+            if left < page_action_left_limit {
+                break;
+            }
+            let rect = RECT {
+                left,
+                top: button_top,
+                right: page_action_cursor,
+                bottom: button_top + button_size,
+            };
+            if page_action.primary {
+                rounded_fill(hdc, &rect, tab_radius, palette.ink);
+                text(
+                    hdc,
+                    &page_action.label,
+                    &rect,
+                    fonts.regular,
+                    palette.paper,
+                    centered,
+                );
+            } else {
+                rounded_fill(hdc, &rect, tab_radius, palette.hover);
+                rounded_stroke(hdc, &rect, tab_radius, palette.line, px(1.0, scale).max(1));
+                text(
+                    hdc,
+                    &page_action.label,
+                    &rect,
+                    fonts.regular,
+                    palette.ink,
+                    centered,
+                );
+            }
+            hits.push(HitRegion {
+                id: 7000 + index as u32,
+                rect,
+                action: ShellAction::InvokePageAction(page_action.id.clone()),
+            });
+            page_action_cursor = left - px(6.0, scale);
+        }
         let mut action_x = group_left;
         let quick = [
             (HIT_BACK, "\u{E72B}", ShellAction::Back),
@@ -4174,6 +4239,7 @@ mod tests {
             username: "owner.demo".to_owned(),
             lang: "fr".to_owned(),
             nav: Vec::new(),
+            actions: Vec::new(),
             authenticated,
             prefs: ShellPreferences::default(),
         }
@@ -4329,6 +4395,21 @@ mod tests {
         assert!(nav_path_active("/products/42", "/products"));
         assert!(nav_path_active("/settings?tab=desktop", "/settings"));
         assert!(!nav_path_active("/dashboard", "/products"));
+    }
+
+    #[test]
+    fn page_action_metadata_round_trips_in_shell_status() {
+        let mut state = status("/products", true);
+        state.actions.push(ShellPageAction {
+            id: "/products::ajouter-un-produit::1".to_owned(),
+            label: "Ajouter un produit".to_owned(),
+            primary: true,
+        });
+        let json = serde_json::to_string(&state).unwrap();
+        let parsed: ShellStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.actions, state.actions);
+        assert!(parsed.actions[0].primary);
+        assert_eq!(parsed.actions[0].label, "Ajouter un produit");
     }
 
     #[test]
