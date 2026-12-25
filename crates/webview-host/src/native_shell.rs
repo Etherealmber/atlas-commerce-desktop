@@ -12,18 +12,21 @@ use serde::{Deserialize, Serialize};
 use tao::event_loop::EventLoopProxy;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen,
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, UpdateWindow,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FillRect, GetStockObject,
+    GetTextExtentPoint32W, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC,
+    ScreenToClient, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
+    SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DLGC_WANTALLKEYS,
@@ -51,6 +54,11 @@ const ID_HOME: u32 = 102;
 const ID_SETTINGS: u32 = 103;
 const ID_RELOAD: u32 = 104;
 const ID_LOGOUT: u32 = 115;
+const ID_ACTIVE_NEW_GROUP: u32 = 400;
+const ID_ACTIVE_UNGROUP: u32 = 401;
+const ID_ACTIVE_GROUP_MENU: u32 = 402;
+const ID_ACTIVE_CLOSE_TAB: u32 = 403;
+const ID_ACTIVE_GROUP_BASE: u32 = 420;
 const ID_TAB_NEW_GROUP: u32 = 200;
 const ID_TAB_UNGROUP: u32 = 201;
 const ID_TAB_CLOSE: u32 = 202;
@@ -58,8 +66,9 @@ const ID_TAB_GROUP_BASE: u32 = 220;
 const ID_GROUP_TOGGLE: u32 = 300;
 const ID_GROUP_DISSOLVE: u32 = 301;
 const ID_GROUP_COLOR_BASE: u32 = 320;
-const SETTINGS_ROUTE: &str = "/settings?tab=app";
+pub(crate) const SETTINGS_ROUTE: &str = "/settings?tab=desktop";
 const MENU_WIDTH_LOGICAL: f64 = 276.0;
+const MENU_RADIUS_LOGICAL: f64 = 12.0;
 
 const HIT_TAB_BASE: u32 = 1;
 const HIT_CLOSE_BASE: u32 = 1000;
@@ -69,6 +78,13 @@ const HIT_THEME: u32 = 2002;
 const HIT_RELOAD: u32 = 2003;
 const HIT_OVERFLOW: u32 = 2004;
 const HIT_PROFILE: u32 = 2005;
+const HIT_BACK: u32 = 2006;
+const HIT_FORWARD: u32 = 2007;
+const HIT_MINIMIZE_WINDOW: u32 = 2008;
+const HIT_MAXIMIZE_WINDOW: u32 = 2009;
+const HIT_CLOSE_WINDOW: u32 = 2010;
+const HIT_SEARCH: u32 = 2011;
+const HIT_NOTIFICATIONS: u32 = 2012;
 const HIT_GROUP_BASE: u32 = 5000;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
@@ -110,6 +126,7 @@ impl ShellTheme {
                 hover: color(241, 245, 249),
                 background: color(244, 245, 247),
                 accent: color(10, 10, 10),
+                brand: color(37, 99, 235),
             },
             Self::Dark => Palette {
                 paper: color(24, 24, 27),
@@ -119,6 +136,7 @@ impl ShellTheme {
                 hover: color(39, 39, 42),
                 background: color(17, 17, 19),
                 accent: color(228, 228, 231),
+                brand: color(96, 165, 250),
             },
         }
     }
@@ -133,6 +151,7 @@ struct Palette {
     hover: COLORREF,
     background: COLORREF,
     accent: COLORREF,
+    brand: COLORREF,
 }
 
 const fn color(red: u8, green: u8, blue: u8) -> COLORREF {
@@ -241,6 +260,24 @@ pub struct TabGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct BitmapImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl BitmapImage {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+        Some(Self {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellModel {
     pub status: ShellStatus,
     pub theme: ShellTheme,
@@ -248,6 +285,7 @@ pub struct ShellModel {
     pub tabs: Vec<ShellTab>,
     pub active: usize,
     pub groups: Vec<TabGroup>,
+    avatar: Option<BitmapImage>,
 }
 
 impl ShellModel {
@@ -259,6 +297,7 @@ impl ShellModel {
             tabs: Vec::new(),
             active: 0,
             groups: Vec::new(),
+            avatar: None,
         };
         model.apply_status(status);
         model
@@ -489,8 +528,8 @@ fn route_title(path: &str) -> String {
     let raw_path = path;
     let path = path.split('?').next().unwrap_or("/");
     let path = path.trim_end_matches('/');
-    if path == "/settings" && raw_path.contains("tab=app") {
-        return "Paramètres de l’application".to_owned();
+    if path == "/settings" && raw_path.contains("tab=desktop") {
+        return "Application de bureau".to_owned();
     }
     let title = match path {
         "" | "/" | "/dashboard" => "Tableau de bord",
@@ -533,15 +572,27 @@ pub enum ShellAction {
     ToggleTheme,
     OpenOverflow,
     OpenProfile,
+    Back,
+    Forward,
     OpenTabMenu(usize),
     ToggleGroup(usize),
     OpenGroupMenu(usize),
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    CloseWindow,
+    DragWindow,
+    Search,
+    Notifications,
+    CloseActiveTab,
+    SelectNextTab,
+    SelectPreviousTab,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellEvent {
     Status(ShellStatus),
     Action(ShellAction),
+    Avatar(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,6 +722,26 @@ impl NativeShell {
         lock(&self.context.model).tabs.len()
     }
 
+    pub fn set_avatar(&self, bytes: Vec<u8>) {
+        let next = if bytes.is_empty() {
+            None
+        } else {
+            match BitmapImage::decode(&bytes) {
+                Some(image) => Some(image),
+                None => return,
+            }
+        };
+        let changed = {
+            let mut model = lock(&self.context.model);
+            let changed = model.avatar != next;
+            model.avatar = next;
+            changed
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
     fn invalidate(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
@@ -712,6 +783,31 @@ impl NativeShell {
         };
         self.invalidate();
         path
+    }
+
+    pub fn close_active_tab(&self) -> Option<String> {
+        let index = lock(&self.context.model).active;
+        self.close_tab(index)
+    }
+
+    pub fn cycle_tab(&self, step: isize) -> Option<String> {
+        let (path, changed) = {
+            let mut model = lock(&self.context.model);
+            let count = model.tabs.len();
+            if count < 2 {
+                return None;
+            }
+            let next = (model.active as isize + step).rem_euclid(count as isize) as usize;
+            if next == model.active {
+                return None;
+            }
+            model.active = next;
+            (model.tabs[next].path.clone(), true)
+        };
+        if changed {
+            self.invalidate();
+        }
+        Some(path)
     }
 
     pub fn move_tab(&self, from: usize, drop_slot: usize) -> bool {
@@ -809,26 +905,45 @@ impl NativeShell {
     }
 
     pub fn open_overflow_menu(&self) -> Option<ShellMenuResult> {
+        let (entries, active, active_group) = {
+            let model = lock(&self.context.model);
+            let active = model.active;
+            let active_group = model.tabs.get(active).and_then(|tab| tab.group);
+            let mut entries = overflow_menu_entries();
+            entries.extend(active_tab_menu_entries(&model));
+            (entries, active, active_group)
+        };
         let command = unsafe {
-            show_custom_menu(
-                self.hwnd,
-                &self.context,
-                ShellAction::OpenOverflow,
-                overflow_menu_entries(),
-            )
+            show_custom_menu(self.hwnd, &self.context, ShellAction::OpenOverflow, entries)
         }?;
-        menu_result(command)
+        match command {
+            ID_ACTIVE_NEW_GROUP => Some(ShellMenuResult::CreateGroup { tab: active }),
+            ID_ACTIVE_UNGROUP => Some(ShellMenuResult::UngroupTab { tab: active }),
+            ID_ACTIVE_CLOSE_TAB => Some(ShellMenuResult::CloseTab(active)),
+            ID_ACTIVE_GROUP_MENU => active_group.and_then(|group| self.open_group_menu(group)),
+            command if command >= ID_ACTIVE_GROUP_BASE => Some(ShellMenuResult::AssignGroup {
+                tab: active,
+                group: (command - ID_ACTIVE_GROUP_BASE) as usize,
+            }),
+            _ => menu_result(command),
+        }
     }
 
     pub fn open_profile_menu(&self) -> Option<ShellMenuResult> {
-        let status = lock(&self.context.model).status.clone();
+        let (status, avatar) = {
+            let model = lock(&self.context.model);
+            (model.status.clone(), model.avatar.clone())
+        };
+        let mut entries = profile_menu_entries(&status);
+        if let Some(MenuEntry::Header {
+            avatar: header_avatar,
+            ..
+        }) = entries.first_mut()
+        {
+            *header_avatar = avatar;
+        }
         let command = unsafe {
-            show_custom_menu(
-                self.hwnd,
-                &self.context,
-                ShellAction::OpenProfile,
-                profile_menu_entries(&status),
-            )
+            show_custom_menu(self.hwnd, &self.context, ShellAction::OpenProfile, entries)
         }?;
         menu_result(command)
     }
@@ -895,6 +1010,7 @@ impl NativeShell {
                 initials: "G".to_owned(),
                 title: group.name.clone(),
                 subtitle: "Groupe d’onglets".to_owned(),
+                avatar: None,
             },
             MenuEntry::Separator,
             MenuEntry::Action {
@@ -966,6 +1082,7 @@ enum MenuEntry {
         title: String,
         subtitle: String,
         initials: String,
+        avatar: Option<BitmapImage>,
     },
     Action {
         id: u32,
@@ -992,7 +1109,7 @@ fn initials_for(name: &str) -> String {
 fn settings_entry() -> MenuEntry {
     MenuEntry::Action {
         id: ID_SETTINGS,
-        label: "Paramètres de l’application".to_owned(),
+        label: "Application de bureau".to_owned(),
         icon: Some("\u{E713}"),
     }
 }
@@ -1025,6 +1142,49 @@ fn overflow_menu_entries() -> Vec<MenuEntry> {
     ]
 }
 
+fn active_tab_menu_entries(model: &ShellModel) -> Vec<MenuEntry> {
+    let Some(tab) = model.tabs.get(model.active) else {
+        return Vec::new();
+    };
+    let mut entries = vec![MenuEntry::Separator];
+    if model.tabs.len() > 1 {
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_CLOSE_TAB,
+            label: "Fermer l’onglet actif".to_owned(),
+            icon: Some("\u{E8BB}"),
+        });
+    }
+    if tab.group.is_some() {
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_GROUP_MENU,
+            label: "Gérer le groupe actif…".to_owned(),
+            icon: Some("\u{E712}"),
+        });
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_UNGROUP,
+            label: "Quitter le groupe".to_owned(),
+            icon: None,
+        });
+    } else {
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_NEW_GROUP,
+            label: "Créer un groupe pour l’onglet actif".to_owned(),
+            icon: None,
+        });
+    }
+    for (index, group) in model.groups.iter().enumerate() {
+        if Some(index) == tab.group {
+            continue;
+        }
+        entries.push(MenuEntry::Action {
+            id: ID_ACTIVE_GROUP_BASE + index as u32,
+            label: format!("Déplacer vers {}", group.name),
+            icon: None,
+        });
+    }
+    entries
+}
+
 fn profile_menu_entries(status: &ShellStatus) -> Vec<MenuEntry> {
     let name = if status.name.trim().is_empty() {
         "Compte Atlas".to_owned()
@@ -1041,6 +1201,7 @@ fn profile_menu_entries(status: &ShellStatus) -> Vec<MenuEntry> {
             initials: initials_for(&name),
             title: name,
             subtitle,
+            avatar: None,
         },
         MenuEntry::Separator,
         settings_entry(),
@@ -1247,7 +1408,7 @@ unsafe fn show_custom_menu(
             Some(raw),
         )
         .ok()?;
-        let radius = px(8.0, scale);
+        let radius = px(MENU_RADIUS_LOGICAL, scale);
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
         let _ = SetWindowRgn(hwnd, Some(region), true);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1397,7 +1558,12 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
             right: width - 1,
             bottom: height - 1,
         };
-        rounded_stroke(memory, &border, px(8.0, scale), palette.line);
+        rounded_stroke(
+            memory,
+            &border,
+            px(MENU_RADIUS_LOGICAL, scale),
+            palette.line,
+        );
         for (index, entry) in context.entries.iter().enumerate() {
             let rect = context.item_rects[index];
             match entry {
@@ -1405,6 +1571,7 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                     title,
                     subtitle,
                     initials,
+                    avatar: header_avatar,
                 } => {
                     let avatar = px(32.0, scale);
                     let avatar_rect = RECT {
@@ -1413,16 +1580,37 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                         right: rect.left + px(10.0, scale) + avatar,
                         bottom: rect.top + (rect.bottom - rect.top - avatar) / 2 + avatar,
                     };
-                    rounded_fill(memory, &avatar_rect, avatar / 2, palette.hover);
-                    rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
-                    text(
-                        memory,
-                        initials,
-                        &avatar_rect,
-                        fonts.small,
-                        palette.ink,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
+                    if let Some(avatar_image) = header_avatar {
+                        let saved = SaveDC(memory);
+                        if saved != 0 {
+                            let region = CreateRoundRectRgn(
+                                avatar_rect.left,
+                                avatar_rect.top,
+                                avatar_rect.right + 1,
+                                avatar_rect.bottom + 1,
+                                avatar,
+                                avatar,
+                            );
+                            let _ = SelectClipRgn(memory, Some(region));
+                            stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
+                            let _ = RestoreDC(memory, saved);
+                            let _ = DeleteObject(HGDIOBJ(region.0));
+                        } else {
+                            stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
+                        }
+                        rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
+                    } else {
+                        rounded_fill(memory, &avatar_rect, avatar / 2, palette.hover);
+                        rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
+                        text(
+                            memory,
+                            initials,
+                            &avatar_rect,
+                            fonts.small,
+                            palette.ink,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
                     let content_left = avatar_rect.right + px(10.0, scale);
                     let title_rect = RECT {
                         left: content_left,
@@ -1632,6 +1820,13 @@ unsafe extern "system" fn window_proc(
                 {
                     let _ = SetCapture(hwnd);
                 }
+                if hit.is_none() {
+                    // Empty chrome is the drag surface of the frameless window.
+                    let _ = context
+                        .events
+                        .send(ShellEvent::Action(ShellAction::DragWindow));
+                    let _ = context.wake.send_event(());
+                }
                 let _ = SetFocus(Some(hwnd));
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
@@ -1690,6 +1885,11 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_KEYDOWN => {
+                if let Some(action) = keyboard_shortcut(wparam) {
+                    let _ = context.events.send(ShellEvent::Action(action));
+                    let _ = context.wake.send_event(());
+                    return LRESULT(0);
+                }
                 let key = wparam.0 as u16;
                 let direction = if key == VK_LEFT.0 || key == VK_UP.0 {
                     -1
@@ -1848,6 +2048,48 @@ fn mouse_position(lparam: LPARAM) -> (i32, i32) {
         (lparam.0 as i16) as i32,
         (((lparam.0 as u32) >> 16) as i16) as i32,
     )
+}
+
+fn shortcut_modifier(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn keyboard_shortcut(wparam: WPARAM) -> Option<ShellAction> {
+    shortcut_action(
+        wparam.0 as u16,
+        shortcut_modifier(VK_CONTROL.0),
+        shortcut_modifier(VK_MENU.0),
+        shortcut_modifier(VK_SHIFT.0),
+    )
+}
+
+fn shortcut_action(key: u16, ctrl: bool, alt: bool, shift: bool) -> Option<ShellAction> {
+    if ctrl && !alt {
+        return match key {
+            k if k == b'K' as u16 => Some(ShellAction::Search),
+            k if k == b'R' as u16 => Some(ShellAction::Reload),
+            k if k == b'T' as u16 => Some(ShellAction::NewTab),
+            k if k == b'W' as u16 => Some(ShellAction::CloseActiveTab),
+            0xBC => Some(ShellAction::Navigate(SETTINGS_ROUTE.to_owned())),
+            k if k == VK_TAB.0 => Some(if shift {
+                ShellAction::SelectPreviousTab
+            } else {
+                ShellAction::SelectNextTab
+            }),
+            0x31..=0x39 => Some(ShellAction::ActivateTab((key - 0x31) as usize)),
+            _ => None,
+        };
+    }
+    if alt && !ctrl && key == VK_LEFT.0 {
+        return Some(ShellAction::Back);
+    }
+    if alt && !ctrl && key == VK_RIGHT.0 {
+        return Some(ShellAction::Forward);
+    }
+    if key == VK_F5.0 {
+        return Some(ShellAction::Reload);
+    }
+    None
 }
 
 fn hit_test(context: &ToolbarContext, x: i32, y: i32) -> Option<HitRegion> {
@@ -2073,6 +2315,98 @@ unsafe fn text_width(hdc: HDC, value: &str, font: HFONT) -> i32 {
     }
 }
 
+fn atlas_logo_image(theme: ShellTheme) -> Option<&'static BitmapImage> {
+    static LIGHT: OnceLock<Option<BitmapImage>> = OnceLock::new();
+    static DARK: OnceLock<Option<BitmapImage>> = OnceLock::new();
+    let slot = match theme {
+        ShellTheme::Light => &LIGHT,
+        ShellTheme::Dark => &DARK,
+    };
+    slot.get_or_init(|| {
+        BitmapImage::decode(match theme {
+            ShellTheme::Light => include_bytes!("../web-dist/atlas-icon-light.png"),
+            ShellTheme::Dark => include_bytes!("../web-dist/atlas-icon-dark.png"),
+        })
+    })
+    .as_ref()
+}
+
+/// Draws a decoded RGBA image into the destination rectangle, alpha-blending
+/// transparent pixels against the active shell surface.
+unsafe fn stretch_bitmap(hdc: HDC, rect: &RECT, image: &BitmapImage, background: COLORREF) {
+    unsafe {
+        if image.width == 0
+            || image.height == 0
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            return;
+        }
+        let bg_r = background.0 & 0xff;
+        let bg_g = (background.0 >> 8) & 0xff;
+        let bg_b = (background.0 >> 16) & 0xff;
+        let mut pixels = Vec::with_capacity(image.rgba.len());
+        for pixel in image.rgba.chunks_exact(4) {
+            let alpha = pixel[3] as u32;
+            let inverse = 255 - alpha;
+            let red = (pixel[0] as u32 * alpha + bg_r * inverse + 127) / 255;
+            let green = (pixel[1] as u32 * alpha + bg_g * inverse + 127) / 255;
+            let blue = (pixel[2] as u32 * alpha + bg_b * inverse + 127) / 255;
+            pixels.extend_from_slice(&[blue as u8, green as u8, red as u8, 255]);
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: image.width as i32,
+                biHeight: -(image.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let _ = SetStretchBltMode(hdc, HALFTONE);
+        let _ = StretchDIBits(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            0,
+            0,
+            image.width as i32,
+            image.height as i32,
+            Some(pixels.as_ptr().cast()),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+}
+
+unsafe fn draw_atlas_logo(
+    hdc: HDC,
+    left: i32,
+    top: i32,
+    size: i32,
+    theme: ShellTheme,
+    background: COLORREF,
+) {
+    unsafe {
+        let Some(image) = atlas_logo_image(theme) else {
+            return;
+        };
+        let rect = RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        };
+        stretch_bitmap(hdc, &rect, image, background);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_chrome(
     hdc: HDC,
@@ -2095,7 +2429,7 @@ unsafe fn draw_chrome(
         let plus_size = px(30.0, scale);
         let tab_height = px(30.0, scale);
         let tab_gap = px(2.0, scale);
-        let tab_radius = px(4.0, scale);
+        let tab_radius = px(8.0, scale);
         let text_flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
         let centered = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
         let display_name = if model.status.name.trim().is_empty() {
@@ -2111,9 +2445,12 @@ unsafe fn draw_chrome(
         let inner_gap = px(6.0, scale);
         let profile_width = profile_pad * 2 + avatar_size + inner_gap + label_width;
         let action_gap = tiny_gap;
-        let action_count = 4; // home, theme, refresh, overflow
+        let action_count = 8; // back, forward, home, search, notifications, theme, refresh, overflow
         let actions_width = action_count * (button_size + action_gap) + profile_width;
-        let group_left = (width - pad - actions_width).max(pad);
+        let window_control_width = px(40.0, scale);
+        let window_controls_width = window_control_width * 3;
+        let content_right = (width - window_controls_width).max(pad);
+        let group_left = (content_right - pad - actions_width).max(pad);
         let separator_x = group_left - px(8.0, scale);
         if separator_x > pad {
             fill(
@@ -2127,7 +2464,18 @@ unsafe fn draw_chrome(
         }
         let tab_y = ((height - tab_height) / 2).max(0);
         let strip_right = separator_x - px(8.0, scale);
-        let available = (strip_right - pad).max(1);
+        let brand_size = px(30.0, scale);
+        let brand_gap = px(10.0, scale);
+        let tab_origin = pad + brand_size + brand_gap;
+        draw_atlas_logo(
+            hdc,
+            pad,
+            (height - brand_size) / 2,
+            brand_size,
+            model.theme,
+            palette.paper,
+        );
+        let available = (strip_right - tab_origin).max(1);
         let visible_tabs = visible_tab_indices(model);
         let tab_count = visible_tabs.len().max(1) as i32;
         let max_tab_width = if model.status.prefs.compact_tabs {
@@ -2141,7 +2489,7 @@ unsafe fn draw_chrome(
             ((available - plus_size - tab_gap - tab_gap * (tab_count - 1)) / tab_count)
                 .clamp(px(72.0, scale), max_tab_width)
         };
-        let mut x = pad;
+        let mut x = tab_origin;
         for index in visible_tabs {
             let tab = &model.tabs[index];
             if x + tab_width > strip_right {
@@ -2216,7 +2564,7 @@ unsafe fn draw_chrome(
                     rect.bottom - accent_h,
                     rect.right - px(4.0, scale),
                     rect.bottom,
-                    palette.accent,
+                    palette.brand,
                 );
             } else if tab_hovered {
                 rounded_fill(hdc, &rect, tab_radius, palette.hover);
@@ -2382,11 +2730,15 @@ unsafe fn draw_chrome(
         let button_top = ((height - button_size) / 2).max(0);
         let mut action_x = group_left;
         let quick = [
+            (HIT_BACK, "\u{E72B}", ShellAction::Back),
+            (HIT_FORWARD, "\u{E72A}", ShellAction::Forward),
             (
                 HIT_HOME,
                 "\u{E80F}",
                 ShellAction::Navigate("/dashboard".to_owned()),
             ),
+            (HIT_SEARCH, "\u{E721}", ShellAction::Search),
+            (HIT_NOTIFICATIONS, "\u{E7ED}", ShellAction::Notifications),
             (
                 HIT_THEME,
                 if model.theme == ShellTheme::Dark {
@@ -2437,7 +2789,7 @@ unsafe fn draw_chrome(
         let profile_rect = RECT {
             left: action_x,
             top: button_top,
-            right: (action_x + profile_width).min(width - px(2.0, scale)),
+            right: (action_x + profile_width).min(content_right - px(2.0, scale)),
             bottom: button_top + button_size,
         };
         if hovered == Some(HIT_PROFILE) {
@@ -2449,17 +2801,38 @@ unsafe fn draw_chrome(
             right: profile_rect.left + profile_pad + avatar_size,
             bottom: profile_rect.top + (button_size - avatar_size) / 2 + avatar_size,
         };
-        rounded_fill(hdc, &avatar_rect, avatar_size / 2, palette.hover);
-        rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
-        let initials = initials_for(&display_name);
-        text(
-            hdc,
-            &initials,
-            &avatar_rect,
-            fonts.small,
-            palette.ink,
-            centered,
-        );
+        if let Some(avatar) = &model.avatar {
+            let saved = SaveDC(hdc);
+            if saved != 0 {
+                let region = CreateRoundRectRgn(
+                    avatar_rect.left,
+                    avatar_rect.top,
+                    avatar_rect.right + 1,
+                    avatar_rect.bottom + 1,
+                    avatar_size,
+                    avatar_size,
+                );
+                let _ = SelectClipRgn(hdc, Some(region));
+                stretch_bitmap(hdc, &avatar_rect, avatar, palette.hover);
+                let _ = RestoreDC(hdc, saved);
+                let _ = DeleteObject(HGDIOBJ(region.0));
+            } else {
+                stretch_bitmap(hdc, &avatar_rect, avatar, palette.hover);
+            }
+            rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
+        } else {
+            rounded_fill(hdc, &avatar_rect, avatar_size / 2, palette.hover);
+            rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
+            let initials = initials_for(&display_name);
+            text(
+                hdc,
+                &initials,
+                &avatar_rect,
+                fonts.small,
+                palette.ink,
+                centered,
+            );
+        }
         let label_rect = RECT {
             left: avatar_rect.right + inner_gap,
             top: profile_rect.top,
@@ -2479,6 +2852,75 @@ unsafe fn draw_chrome(
             rect: profile_rect,
             action: ShellAction::OpenProfile,
         });
+        let controls_left = width - window_controls_width;
+        fill(
+            hdc,
+            controls_left,
+            px(8.0, scale),
+            controls_left + px(1.0, scale).max(1),
+            height - px(8.0, scale),
+            palette.line,
+        );
+        for (index, (id, glyph, action, danger)) in [
+            (
+                HIT_MINIMIZE_WINDOW,
+                "\u{E921}",
+                ShellAction::MinimizeWindow,
+                false,
+            ),
+            (
+                HIT_MAXIMIZE_WINDOW,
+                "\u{E922}",
+                ShellAction::ToggleMaximizeWindow,
+                false,
+            ),
+            (HIT_CLOSE_WINDOW, "\u{E8BB}", ShellAction::CloseWindow, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button = RECT {
+                left: controls_left + window_control_width * index as i32,
+                top: 0,
+                right: controls_left + window_control_width * (index as i32 + 1),
+                bottom: height,
+            };
+            if hovered == Some(id) {
+                fill(
+                    hdc,
+                    button.left,
+                    button.top,
+                    button.right,
+                    button.bottom,
+                    if danger {
+                        color(196, 43, 28)
+                    } else {
+                        palette.hover
+                    },
+                );
+            }
+            text(
+                hdc,
+                glyph,
+                &button,
+                fonts.icons,
+                if hovered == Some(id) {
+                    if danger {
+                        color(255, 255, 255)
+                    } else {
+                        palette.ink
+                    }
+                } else {
+                    palette.muted
+                },
+                centered,
+            );
+            hits.push(HitRegion {
+                id,
+                rect: button,
+                action,
+            });
+        }
         if has_focus && let Some(hit) = hits.iter().rev().find(|hit| Some(hit.id) == focused) {
             let inset = px(2.0, scale);
             let ring = RECT {
@@ -2608,12 +3050,12 @@ mod tests {
     #[test]
     fn app_settings_route_selects_the_application_face() {
         assert_eq!(
-            route_title("/settings?tab=app"),
-            "Paramètres de l’application"
+            route_title("/settings?tab=desktop"),
+            "Application de bureau"
         );
         assert_eq!(route_title("/settings"), "Réglages");
-        let model = ShellModel::new(status("/settings?tab=app", true));
-        assert_eq!(model.tabs[0].title, "Paramètres de l’application");
+        let model = ShellModel::new(status("/settings?tab=desktop", true));
+        assert_eq!(model.tabs[0].title, "Application de bureau");
     }
 
     #[test]
@@ -2632,7 +3074,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(settings.len(), 1);
-            assert_eq!(settings[0], (ID_SETTINGS, "Paramètres de l’application"));
+            assert_eq!(settings[0], (ID_SETTINGS, "Application de bureau"));
             for entry in entries {
                 if let MenuEntry::Action { label, .. } = entry {
                     let lower = label.to_lowercase();
@@ -2649,17 +3091,64 @@ mod tests {
     }
 
     #[test]
+    fn tab_and_group_actions_are_available_in_overflow_and_right_click_menus() {
+        let mut model = ShellModel::new(status("/dashboard", true));
+        model.new_tab();
+        let entries = active_tab_menu_entries(&model);
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_CLOSE_TAB,
+                ..
+            }
+        )));
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_NEW_GROUP,
+                ..
+            }
+        )));
+        let active = model.active;
+        let _group = model.create_group_for_tab(active).expect("group");
+        let entries = active_tab_menu_entries(&model);
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_GROUP_MENU,
+                ..
+            }
+        )));
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_UNGROUP,
+                ..
+            }
+        )));
+        assert!(!entries.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_ACTIVE_NEW_GROUP,
+                ..
+            }
+        )));
+    }
+
+    #[test]
     fn atlas_palette_covers_both_themes() {
         let light = ShellTheme::Light.palette();
         assert_eq!(light.paper, color(255, 255, 255));
         assert_eq!(light.ink, color(15, 23, 42));
         assert_eq!(light.line, color(232, 234, 239));
         assert_eq!(light.accent, color(10, 10, 10));
+        assert_eq!(light.brand, color(37, 99, 235));
         let dark = ShellTheme::Dark.palette();
         assert_eq!(dark.paper, color(24, 24, 27));
         assert_eq!(dark.ink, color(228, 228, 231));
         assert_eq!(dark.line, color(48, 48, 54));
         assert_eq!(dark.accent, color(228, 228, 231));
+        assert_eq!(dark.brand, color(96, 165, 250));
     }
 
     #[test]
@@ -2668,19 +3157,19 @@ mod tests {
         model.new_tab();
         model.apply_status(status("/products", true));
         model.new_tab();
-        model.apply_status(status("/settings?tab=app", true));
+        model.apply_status(status("/settings?tab=desktop", true));
         assert_eq!(
             model
                 .tabs
                 .iter()
                 .map(|tab| tab.path.as_str())
                 .collect::<Vec<_>>(),
-            vec!["/dashboard", "/products", "/settings?tab=app"]
+            vec!["/dashboard", "/products", "/settings?tab=desktop"]
         );
         assert!(model.move_tab(0, 3));
         assert_eq!(model.active, 1);
         assert_eq!(model.tabs[0].path, "/products");
-        assert_eq!(model.tabs[1].path, "/settings?tab=app");
+        assert_eq!(model.tabs[1].path, "/settings?tab=desktop");
         assert_eq!(model.tabs[2].path, "/dashboard");
         model.activate_tab(0);
         assert!(model.move_tab(0, 2));
@@ -2745,5 +3234,53 @@ mod tests {
         let source = include_str!("native_shell.rs");
         assert!(source.contains("CreateWindowExW"));
         assert!(source.contains("DrawTextW"));
+        assert!(source.contains("atlas-icon-light.png"));
+        assert!(source.contains("atlas-icon-dark.png"));
+    }
+
+    #[test]
+    fn embedded_png_brand_assets_decode_and_follow_theme() {
+        let light = atlas_logo_image(ShellTheme::Light).expect("light PNG logo");
+        let dark = atlas_logo_image(ShellTheme::Dark).expect("dark PNG logo");
+        assert_eq!((light.width, light.height), (253, 253));
+        assert_eq!((dark.width, dark.height), (253, 253));
+        assert_ne!(light.rgba, dark.rgba);
+        assert!(light.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn keyboard_shortcuts_map_to_native_shell_actions() {
+        assert_eq!(
+            shortcut_action(b'K' as u16, true, false, false),
+            Some(ShellAction::Search)
+        );
+        assert_eq!(
+            shortcut_action(b'T' as u16, true, false, false),
+            Some(ShellAction::NewTab)
+        );
+        assert_eq!(
+            shortcut_action(b'W' as u16, true, false, false),
+            Some(ShellAction::CloseActiveTab)
+        );
+        assert_eq!(
+            shortcut_action(VK_TAB.0, true, false, true),
+            Some(ShellAction::SelectPreviousTab)
+        );
+        assert_eq!(
+            shortcut_action(VK_TAB.0, true, false, false),
+            Some(ShellAction::SelectNextTab)
+        );
+        assert_eq!(
+            shortcut_action(VK_F5.0, false, false, false),
+            Some(ShellAction::Reload)
+        );
+        assert_eq!(
+            shortcut_action(b'3' as u16, true, false, false),
+            Some(ShellAction::ActivateTab(2))
+        );
+        assert_eq!(
+            shortcut_action(0xBC, true, false, false),
+            Some(ShellAction::Navigate(SETTINGS_ROUTE.to_owned()))
+        );
     }
 }

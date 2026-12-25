@@ -29,6 +29,7 @@ fastframe-autostart.workspace = true
 fastframe-update.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

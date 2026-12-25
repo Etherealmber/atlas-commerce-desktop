@@ -1,1 +1,0 @@
-import{r as t,c as u}from"./vendor-react-BcWtUBev.js";function s({children:e,enabled:o=!0}){const[r,n]=t.useState(!1);return t.useEffect(()=>n(!0),[]),!o||!r||typeof document>"u"?null:u.createPortal(e,document.body)}export{s as F};

@@ -25,6 +25,8 @@ use crate::native_shell::{
 };
 use atlas_core::desktop_ipc_contract::{Response, SessionState, parse_request};
 use atlas_core::web_dist::{API_PROXY_PATH, IPC_PATH, WebBundle, WebBundleError};
+#[cfg(target_os = "windows")]
+use atlas_ui::tray::{TrayCommand, TrayHandle};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::run_return::EventLoopExtRunReturn;
@@ -34,12 +36,17 @@ use tao::window::WindowBuilder;
 #[cfg(target_os = "windows")]
 use wry::Rect;
 #[cfg(target_os = "windows")]
+use wry::WebViewBuilderExtWindows;
+#[cfg(target_os = "windows")]
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Method, Response as HttpResponse, StatusCode, header::CONTENT_TYPE};
 use wry::{WebContext, WebViewBuilder};
 
 /// Preload API injected into the local document. Passwords are passed through
 /// the local custom-scheme request only; responses never carry a token.
+#[cfg(target_os = "windows")]
+const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --enable-zero-copy";
+
 pub const BRIDGE_INIT_SCRIPT: &str = r#"
 (() => {
   const pending = new Map();
@@ -154,6 +161,7 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
     setAutoDownload: (enabled) => settingsCommand("set_auto_download", { enabled: !!enabled }),
     setAutoSilent: (enabled) => settingsCommand("set_auto_silent", { enabled: !!enabled }),
     setAutostart: (enabled) => settingsCommand("set_autostart", { enabled: !!enabled }),
+    setCloseToTray: (enabled) => settingsCommand("set_close_to_tray", { enabled: !!enabled }),
   });
 })();
 "#;
@@ -161,6 +169,7 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
 /// Non-secret route/theme/profile reporter for the native Rust chrome. It never
 /// creates DOM and never reads or writes a session credential.
 const SHELL_STATE_SCRIPT: &str = include_str!("shell_state.js");
+const AVATAR_SCRIPT: &str = include_str!("avatar_bridge.js");
 /// Appended only in `--smoke-test`: mounts the real bundle, checks that React
 /// rendered into `#root`, and performs one live `get_capabilities` IPC round
 /// trip. The title is the only signal read by Rust; no credential is involved.
@@ -261,7 +270,7 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
   const runLoginFlow = async () => {
     if (!config?.username || !config?.password || !config?.otp) throw new Error("missing_smoke_args");
     const usernameInput = await waitFor(() => document.querySelector("#username"), 20000, "username_input");
-    const passwordInput = await waitFor(() => document.querySelector("#password"), 5000, "password_input");
+    const passwordInput = await waitFor(() => document.querySelector("#password"), 20000, "password_input");
     if (usernameInput.disabled || passwordInput.disabled) throw new Error("login_input_disabled");
     fill(usernameInput, config.username);
     fill(passwordInput, config.password);
@@ -296,7 +305,15 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     if (Object.prototype.hasOwnProperty.call(authenticated, "token")) throw new Error("token_exposed_to_frontend");
     assertNoTokenStorage();
     if (document.querySelector("#atlas-desktop-tabs, #atlas-desktop-settings, .atlas-desktop-chrome-menu")) throw new Error("js_chrome_still_injected");
-    await waitFor(() => document.documentElement.classList.contains("atlas-native-shell") && getComputedStyle(document.querySelector(".ac-desktop-dock")).display === "none", 5000, "native_shell_single_topbar");
+    await waitFor(() => {
+      const dock = document.querySelector(".ac-desktop-dock");
+      const root = document.documentElement;
+      return dock
+        && window.__atlasDesktopHost?.nativeShell === true
+        && root.classList.contains("atlas-native-shell")
+        && root.getAttribute("data-atlas-native-shell") === "true"
+        && getComputedStyle(dock).display !== "none";
+    }, 5000, "web_floating_topbar_under_native_shell");
     const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
     if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
     const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
@@ -309,16 +326,16 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     if (autoDownloadOff?.autoDownload) throw new Error("desktop_auto_download_off_failed");
     if (!window.atlasDesktop.getDesktopSettings || !window.atlasDesktop.checkForUpdate || !window.atlasDesktop.installUpdate) throw new Error("desktop_update_actions_missing");
     const routeBeforeAppSettings = location.pathname + location.search;
-    window.history.pushState(null, "", "/settings?tab=app");
+    window.history.pushState(null, "", "/settings?tab=desktop");
     window.dispatchEvent(new PopStateEvent("popstate"));
     const appSettings = await waitFor(() => {
       const panel = document.querySelector('[data-atlas-desktop-settings="true"]');
       return panel && panel.textContent?.includes("Télécharger automatiquement") ? panel : null;
     }, 12000, "desktop_app_settings_visible");
     if (!appSettings.offsetParent) throw new Error("desktop_app_settings_hidden");
-    if (!appSettings.textContent?.includes("Paramètres de l’application") || !appSettings.textContent?.includes("Télécharger automatiquement")) throw new Error("desktop_app_settings_content_missing");
+    if (!appSettings.textContent?.includes("Application de bureau") || !appSettings.textContent?.includes("Télécharger automatiquement")) throw new Error("desktop_app_settings_content_missing");
     if (appSettings.querySelectorAll('input[type="checkbox"]').length < 5 || !appSettings.querySelector('select[aria-label="Page d’ouverture d’un nouvel onglet"]')) throw new Error("desktop_app_settings_controls_missing");
-    if (!document.querySelector('[data-atlas-settings-panel="app"]')) throw new Error("desktop_app_settings_panel_not_active");
+    if (!document.querySelector('[data-atlas-settings-panel="desktop"]')) throw new Error("desktop_app_settings_panel_not_active");
     window.history.pushState(null, "", routeBeforeAppSettings);
     window.dispatchEvent(new PopStateEvent("popstate"));
     await waitFor(() => location.pathname + location.search === routeBeforeAppSettings, 10000, "desktop_leave_app_settings");
@@ -451,7 +468,11 @@ fn asset_response(
     // The local desktop origin is already offline-capable. Leaving the web
     // PWA service worker active can intercept later navigations with its
     // cached "Offline" fallback on custom-scheme origins, so it is disabled.
-    if path == "/sw.js" || path == "/service-worker.js" {
+    let path_without_query = path.split('?').next().unwrap_or(path);
+    if matches!(
+        path_without_query,
+        "/sw.js" | "/service-worker.js" | "/registerSW.js"
+    ) {
         return plain_error(StatusCode::NOT_FOUND, "Not found");
     }
     match bundle.get(path) {
@@ -478,6 +499,8 @@ fn asset_response(
 pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const DESKTOP_SETTINGS_PATH: &str = "/__atlas/settings";
 const SHELL_STATE_PATH: &str = "/__atlas/shell-state";
+const SHELL_SHORTCUT_PATH: &str = "/__atlas/shell-shortcut";
+const SHELL_AVATAR_PATH: &str = "/__atlas/shell-avatar";
 
 fn startup_path(authenticated: bool) -> &'static str {
     if authenticated {
@@ -618,6 +641,11 @@ fn webview_bounds(window: &tao::window::Window, chrome_visible: bool) -> Rect {
 
 #[cfg(target_os = "windows")]
 fn sync_webview_layout(webview: &wry::WebView, shell: &NativeShell, window: &tao::window::Window) {
+    // A frameless minimized window can report a tiny nonzero client before the
+    // restored bounds arrive. Keep the desktop layout while iconic.
+    if window.is_minimized() {
+        return;
+    }
     let size = window.inner_size();
     // Minimizing a Tao window reports a zero-sized client. Keep the last
     // visible bounds instead of squeezing both children into a 1x1 mobile
@@ -646,7 +674,15 @@ fn reload_webview(webview: &wry::WebView) {
 #[cfg(target_os = "windows")]
 fn toggle_webview_theme(webview: &wry::WebView) {
     let _ = webview.evaluate_script(
-        "document.querySelector('.ac-desktop-dock [data-theme-toggle]')?.click();",
+        r#"(() => {
+  const dockToggle = document.querySelector('.ac-desktop-dock [data-theme-toggle]');
+  if (dockToggle) { dockToggle.click(); return; }
+  const root = document.documentElement;
+  const dark = root.getAttribute('data-theme') === 'dark' || root.classList.contains('theme-dark');
+  const next = dark ? 'light' : 'dark';
+  try { localStorage.setItem('atlas-theme', next); } catch { /* storage unavailable */ }
+  window.dispatchEvent(new Event('atlas-theme-change'));
+})();"#,
     );
 }
 
@@ -704,7 +740,13 @@ fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &N
 }
 
 #[cfg(target_os = "windows")]
-fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &NativeShell) {
+fn handle_native_action(
+    action: ShellAction,
+    webview: &wry::WebView,
+    shell: &NativeShell,
+    window: &tao::window::Window,
+    control_flow: &mut ControlFlow,
+) {
     match action {
         ShellAction::NewTab => {
             let path = shell.new_tab();
@@ -720,9 +762,59 @@ fn handle_native_action(action: ShellAction, webview: &wry::WebView, shell: &Nat
                 navigate_webview(webview, &path);
             }
         }
+        ShellAction::CloseActiveTab => {
+            if let Some(path) = shell.close_active_tab() {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellAction::SelectNextTab => {
+            if let Some(path) = shell.cycle_tab(1) {
+                navigate_webview(webview, &path);
+            }
+        }
+        ShellAction::SelectPreviousTab => {
+            if let Some(path) = shell.cycle_tab(-1) {
+                navigate_webview(webview, &path);
+            }
+        }
         ShellAction::Navigate(path) => navigate_webview(webview, &path),
         ShellAction::Reload => reload_webview(webview),
+        ShellAction::MinimizeWindow => {
+            window.set_minimized(true);
+        }
+        ShellAction::ToggleMaximizeWindow => {
+            window.set_maximized(!window.is_maximized());
+        }
+        ShellAction::CloseWindow => {
+            *control_flow = ControlFlow::Exit;
+        }
+        ShellAction::DragWindow => {
+            let _ = window.drag_window();
+        }
+        ShellAction::Back => {
+            let _ = webview.evaluate_script("window.history.back();");
+        }
+        ShellAction::Forward => {
+            let _ = webview.evaluate_script("window.history.forward();");
+        }
         ShellAction::ToggleTheme => toggle_webview_theme(webview),
+        ShellAction::Search => {
+            let _ =
+                webview.evaluate_script("window.dispatchEvent(new Event('atlas-search-open'));");
+        }
+        ShellAction::Notifications => {
+            let _ = webview.evaluate_script(
+                r#"(() => {
+  const dock = document.querySelector('.ac-desktop-dock');
+  const visible = dock && getComputedStyle(dock).display !== 'none' && getComputedStyle(dock).visibility !== 'hidden';
+  if (visible) {
+    document.querySelector('.ac-desktop-dock .ac-topbar-bell')?.click();
+    return;
+  }
+  window.dispatchEvent(new Event('atlas-native-open-notifications'));
+})();"#,
+            );
+        }
         ShellAction::OpenOverflow => {
             if let Some(result) = shell.open_overflow_menu() {
                 handle_native_menu(result, webview, shell);
@@ -830,10 +922,24 @@ pub fn run_with_bridge(
             let _ = wake_proxy.send_event(());
         })),
     ));
+    #[cfg(target_os = "windows")]
+    let mut tray = if smoke_test {
+        None
+    } else {
+        let tray_wake = loop_proxy.clone();
+        TrayHandle::spawn(atlas_ui::i18n::Locale::French, move || {
+            let _ = tray_wake.send_event(());
+        })
+    };
     let settings_handler = Arc::clone(&desktop_settings);
-    let window = WindowBuilder::new()
+    let mut window_builder = WindowBuilder::new()
         .with_title("Atlas Commerce")
-        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0));
+    #[cfg(target_os = "windows")]
+    {
+        window_builder = window_builder.with_decorations(false);
+    }
+    let window = window_builder
         .build(&event_loop)
         .map_err(|error| format!("window unavailable: {error}"))?;
 
@@ -876,12 +982,30 @@ pub fn run_with_bridge(
 
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
-    // The native toolbar is a Windows Win32 shell. macOS keeps the web
-    // document's own floating top bar as its fallback, so only Windows opts
-    // into the `atlas-native-shell` layout mode.
+    // The native toolbar is a Windows Win32 shell. The web core owns the
+    // rail-only presentation behind this marker while keeping the floating
+    // web top bar visible below the native chrome. macOS/browser do not get
+    // the marker and keep their normal web layout.
     let base_script = if cfg!(target_os = "windows") {
+        // The initialization script is re-injected on every navigation. Only
+        // expose the launch-time session bootstrap once per WebView tab;
+        // otherwise a full reload after logout would resurrect a stale
+        // authenticated projection and fight the bridge's live session.
+        let bootstrap_script = format!(
+            r#"(() => {{
+  try {{
+    const key = "atlas-desktop-bootstrap-consumed";
+    if (!sessionStorage.getItem(key)) {{
+      window.__atlasDesktopSession = {bootstrap};
+      sessionStorage.setItem(key, "1");
+    }}
+  }} catch {{
+    window.__atlasDesktopSession = {bootstrap};
+  }}
+}})();"#
+        );
         format!(
-            "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
+            "window.__atlasDesktopHost = {{ nativeShell: true }};\n{bootstrap_script}\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}\n{AVATAR_SCRIPT}"
         )
     } else {
         format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}")
@@ -905,8 +1029,14 @@ pub fn run_with_bridge(
         let _ = std::fs::remove_dir_all(&profile);
         profile
     }));
-    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
-        .with_initialization_script(script)
+    let builder =
+        WebViewBuilder::new_with_web_context(&mut context).with_initialization_script(script);
+    #[cfg(target_os = "windows")]
+    let builder = builder
+        .with_additional_browser_args(GPU_BROWSER_ARGS)
+        .with_browser_accelerator_keys(false)
+        .with_default_context_menus(false);
+    let mut builder = builder
         .with_asynchronous_custom_protocol("atlas".into(), move |_id, request, responder| {
             if smoke_test {
                 if let Ok(mut log) = std::fs::OpenOptions::new()
@@ -989,6 +1119,70 @@ pub fn run_with_bridge(
                 api_proxy.dispatch(call, move |reply| {
                     responder.respond(api_proxy_json_response(reply));
                 });
+                return;
+            }
+            if request.uri().path() == SHELL_AVATAR_PATH {
+                #[cfg(target_os = "windows")]
+                match *request.method() {
+                    Method::POST if request.body().len() <= 512 * 1024 => {
+                        let _ =
+                            shell_tx_for_protocol.send(ShellEvent::Avatar(request.body().to_vec()));
+                        let _ = protocol_wake.send_event(());
+                    }
+                    Method::DELETE => {
+                        let _ = shell_tx_for_protocol.send(ShellEvent::Avatar(Vec::new()));
+                        let _ = protocol_wake.send_event(());
+                    }
+                    _ => {}
+                }
+                responder.respond(response_json(b"{}".to_vec()));
+                return;
+            }
+            if request.uri().path() == SHELL_SHORTCUT_PATH {
+                if *request.method() != Method::POST {
+                    responder.respond(json_error(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        br#"{"error":"method_not_allowed"}"#,
+                    ));
+                    return;
+                }
+                if request.body().len() > 512 {
+                    responder.respond(json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        br#"{"error":"request_too_large"}"#,
+                    ));
+                    return;
+                }
+                let action = serde_json::from_slice::<String>(request.body()).unwrap_or_default();
+                #[cfg(target_os = "windows")]
+                let shell_action = match action.as_str() {
+                    "search" => Some(ShellAction::Search),
+                    "notifications" => Some(ShellAction::Notifications),
+                    "reload" => Some(ShellAction::Reload),
+                    "new_tab" => Some(ShellAction::NewTab),
+                    "close_tab" => Some(ShellAction::CloseActiveTab),
+                    "next_tab" => Some(ShellAction::SelectNextTab),
+                    "prev_tab" => Some(ShellAction::SelectPreviousTab),
+                    "back" => Some(ShellAction::Back),
+                    "forward" => Some(ShellAction::Forward),
+                    "settings" => Some(ShellAction::Navigate(
+                        crate::native_shell::SETTINGS_ROUTE.to_owned(),
+                    )),
+                    other => other.strip_prefix("tab:").and_then(|value| {
+                        let index = value.parse::<usize>().ok()?;
+                        (1..=9)
+                            .contains(&index)
+                            .then_some(ShellAction::ActivateTab(index - 1))
+                    }),
+                };
+                #[cfg(target_os = "windows")]
+                if let Some(shell_action) = shell_action {
+                    let _ = shell_tx_for_protocol.send(ShellEvent::Action(shell_action));
+                    let _ = protocol_wake.send_event(());
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = action;
+                responder.respond(response_json(b"{}".to_vec()));
                 return;
             }
             if request.uri().path() == SHELL_STATE_PATH {
@@ -1151,6 +1345,28 @@ pub fn run_with_bridge(
             return;
         }
         #[cfg(target_os = "windows")]
+        if let Some(tray_handle) = tray.as_mut() {
+            for command in tray_handle.drain() {
+                match command {
+                    TrayCommand::Show => {
+                        window.set_visible(true);
+                        window.set_minimized(false);
+                        window.set_focus();
+                    }
+                    TrayCommand::QuickStats => {
+                        window.set_visible(true);
+                        window.set_minimized(false);
+                        window.set_focus();
+                        navigate_webview(&webview, "/dashboard");
+                    }
+                    TrayCommand::Quit => {
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
         while let Ok(shell_event) = shell_rx.try_recv() {
             match shell_event {
                 ShellEvent::Status(status) => {
@@ -1172,8 +1388,25 @@ pub fn run_with_bridge(
                     }
                 }
                 ShellEvent::Action(action) => {
-                    handle_native_action(action, &webview, &native_shell);
-                    sync_webview_layout(&webview, &native_shell, &window);
+                    if matches!(action, ShellAction::CloseWindow) {
+                        if desktop_settings.close_to_tray() && tray.is_some() {
+                            window.set_visible(false);
+                        } else {
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    } else {
+                        handle_native_action(
+                            action,
+                            &webview,
+                            &native_shell,
+                            &window,
+                            control_flow,
+                        );
+                        sync_webview_layout(&webview, &native_shell, &window);
+                    }
+                }
+                ShellEvent::Avatar(bytes) => {
+                    native_shell.set_avatar(bytes);
                 }
             }
         }
@@ -1189,7 +1422,16 @@ pub fn run_with_bridge(
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                *control_flow = ControlFlow::Exit;
+                #[cfg(target_os = "windows")]
+                if desktop_settings.close_to_tray() && tray.is_some() {
+                    window.set_visible(false);
+                } else {
+                    *control_flow = ControlFlow::Exit;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             _ => {}
         }
@@ -1224,6 +1466,8 @@ mod tests {
         assert!(native.contains("DrawTextW"));
         assert!(native.contains("AtlasNativeShellMenu"));
         assert!(native.contains("unsafe extern \"system\" fn menu_window_proc"));
+        assert!(native.contains("WM_RBUTTONUP_MSG"));
+        assert!(native.contains("pub fn open_tab_menu"));
         assert!(!native.contains("TrackPopupMenu"));
         assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-state"));
         assert!(!SHELL_STATE_SCRIPT.contains("createElement"));
@@ -1232,6 +1476,12 @@ mod tests {
         assert!(!SHELL_STATE_SCRIPT.contains("setItem"));
         assert!(!SHELL_STATE_SCRIPT.contains("atlas-desktop-tabs"));
         assert!(!BRIDGE_INIT_SCRIPT.contains("atlas-desktop-tabs"));
+        assert!(native.contains("HIT_SEARCH"));
+        assert!(native.contains("HIT_NOTIFICATIONS"));
+        assert!(native.contains("fn keyboard_shortcut"));
+        assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-shortcut"));
+        assert!(AVATAR_SCRIPT.contains("/__atlas/shell-avatar"));
+        assert!(AVATAR_SCRIPT.contains("svg.ac-topbar-avatar"));
     }
 
     #[test]

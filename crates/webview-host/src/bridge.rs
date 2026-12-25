@@ -249,6 +249,9 @@ impl DesktopBridge {
                 }
             }
             Request::Logout { .. } => {
+                // Revoke the server session when online. Local sign-out is
+                // still completed if the server is unreachable.
+                let _ = self.client.logout().await;
                 let session = self
                     .session
                     .read()

@@ -1,7 +1,6 @@
 // Non-visual state reporter for the native Rust shell. It never creates DOM or
 // touches credentials; the tab bar and menus are drawn by native_shell.rs.
 (() => {
-  try { document.documentElement.classList.add("atlas-native-shell"); } catch { /* older engine */ }
   let last = "";
   const readShellPrefs = () => {
     const fallback = { compactTabs: false, wheelCyclesTabs: true, newTab: "dashboard" };
@@ -14,12 +13,37 @@
       };
     } catch { return fallback; }
   };
+  // Desktop rail presentation until the web-core desktop-host rules win the
+  // legacy sidebar specificity stack.
+  const applyRailChrome = () => {
+    try {
+      for (const el of document.querySelectorAll(".ac-sidebar .logo, .ac-sidebar .sidebar-settings-nav")) {
+        if (el.style.getPropertyValue("display") !== "none" || el.style.getPropertyPriority("display") !== "important") {
+          el.style.setProperty("display", "none", "important");
+        }
+      }
+      const rail = document.querySelector(".ac-sidebar");
+      if (!rail) return;
+      const centered = [
+        ["top", "50%"],
+        ["bottom", "auto"],
+        ["height", "auto"],
+        ["max-height", "calc(100vh - 96px)"],
+        ["transform", "translateY(-50%)"],
+        ["margin-top", "0"],
+        ["margin-bottom", "0"],
+      ];
+      for (const [name, value] of centered) {
+        if (rail.style.getPropertyValue(name) !== value || rail.style.getPropertyPriority(name) !== "important") {
+          rail.style.setProperty(name, value, "important");
+        }
+      }
+    } catch { /* rail-only chrome is best effort */ }
+  };
   const report = () => {
     try {
       const root = document.documentElement;
-      if (!root.classList.contains("atlas-native-shell")) {
-        root.classList.add("atlas-native-shell");
-      }
+      applyRailChrome();
       const name = (localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "").trim();
       const authenticated = !!document.querySelector(".ac-topbar-user-btn") || !!localStorage.getItem("stock_auth_user");
       const state = {
@@ -48,6 +72,35 @@
   window.addEventListener("offline", report);
   window.addEventListener("atlas-profile-changed", report);
   window.addEventListener("atlas-shell-prefs-changed", report);
+  window.addEventListener("keydown", (event) => {
+    const key = event.key;
+    const lower = key.toLowerCase();
+    let action = null;
+    if (event.ctrlKey && !event.altKey) {
+      if (lower === "k") action = "search";
+      else if (lower === "r") action = "reload";
+      else if (lower === "t") action = "new_tab";
+      else if (lower === "w") action = "close_tab";
+      else if (key === "," || event.code === "Comma") action = "settings";
+      else if (key === "Tab") action = event.shiftKey ? "prev_tab" : "next_tab";
+      else if (/^[1-9]$/.test(key)) action = "tab:" + key;
+    } else if (event.altKey && !event.ctrlKey) {
+      if (key === "ArrowLeft") action = "back";
+      else if (key === "ArrowRight") action = "forward";
+    } else if (key === "F5") {
+      action = "reload";
+    }
+    if (!action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    fetch("/__atlas/shell-shortcut", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(action),
+      keepalive: true,
+    }).catch(() => {});
+  }, true);
   window.setInterval(report, 300);
   try {
     new MutationObserver(report).observe(document.documentElement, {
