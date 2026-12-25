@@ -57,10 +57,14 @@ const ID_ACTIVE_UNGROUP: u32 = 401;
 const ID_ACTIVE_GROUP_MENU: u32 = 402;
 const ID_ACTIVE_CLOSE_TAB: u32 = 403;
 const ID_ACTIVE_GROUP_BASE: u32 = 420;
+const ID_TAB_NEW_GROUP: u32 = 200;
+const ID_TAB_UNGROUP: u32 = 201;
+const ID_TAB_CLOSE: u32 = 202;
+const ID_TAB_GROUP_BASE: u32 = 220;
 const ID_GROUP_TOGGLE: u32 = 300;
 const ID_GROUP_DISSOLVE: u32 = 301;
 const ID_GROUP_COLOR_BASE: u32 = 320;
-const SETTINGS_ROUTE: &str = "/settings?tab=app";
+const SETTINGS_ROUTE: &str = "/settings?tab=desktop";
 const MENU_WIDTH_LOGICAL: f64 = 276.0;
 
 const HIT_TAB_BASE: u32 = 1;
@@ -80,6 +84,7 @@ const HIT_GROUP_BASE: u32 = 5000;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
 const WM_MBUTTONUP_MSG: u32 = 0x0208;
+const WM_RBUTTONUP_MSG: u32 = 0x0205;
 const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 const GROUP_COLORS: [(u8, u8, u8); 6] = [
     (37, 99, 235),
@@ -498,8 +503,8 @@ fn route_title(path: &str) -> String {
     let raw_path = path;
     let path = path.split('?').next().unwrap_or("/");
     let path = path.trim_end_matches('/');
-    if path == "/settings" && raw_path.contains("tab=app") {
-        return "Paramètres de l’application".to_owned();
+    if path == "/settings" && raw_path.contains("tab=desktop") {
+        return "Application de bureau".to_owned();
     }
     let title = match path {
         "" | "/" | "/dashboard" => "Tableau de bord",
@@ -544,6 +549,7 @@ pub enum ShellAction {
     OpenProfile,
     Back,
     Forward,
+    OpenTabMenu(usize),
     ToggleGroup(usize),
     OpenGroupMenu(usize),
     MinimizeWindow,
@@ -860,6 +866,61 @@ impl NativeShell {
         menu_result(command)
     }
 
+    pub fn open_tab_menu(&self, tab_index: usize) -> Option<ShellMenuResult> {
+        let (tab, groups) = {
+            let model = lock(&self.context.model);
+            let tab = model.tabs.get(tab_index)?.clone();
+            (tab, model.groups.clone())
+        };
+        let mut entries = vec![MenuEntry::Action {
+            id: ID_TAB_NEW_GROUP,
+            label: "Nouveau groupe".to_owned(),
+            icon: None,
+        }];
+        for (group, entry) in groups.iter().enumerate() {
+            entries.push(MenuEntry::Action {
+                id: ID_TAB_GROUP_BASE + group as u32,
+                label: if tab.group == Some(group) {
+                    format!("✓ {}", entry.name)
+                } else {
+                    entry.name.clone()
+                },
+                icon: None,
+            });
+        }
+        if tab.group.is_some() {
+            entries.push(MenuEntry::Action {
+                id: ID_TAB_UNGROUP,
+                label: "Quitter le groupe".to_owned(),
+                icon: None,
+            });
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Action {
+            id: ID_TAB_CLOSE,
+            label: "Fermer l’onglet".to_owned(),
+            icon: Some("\u{E8BB}"),
+        });
+        let command = unsafe {
+            show_custom_menu(
+                self.hwnd,
+                &self.context,
+                ShellAction::OpenTabMenu(tab_index),
+                entries,
+            )
+        }?;
+        match command {
+            ID_TAB_NEW_GROUP => Some(ShellMenuResult::CreateGroup { tab: tab_index }),
+            ID_TAB_UNGROUP => Some(ShellMenuResult::UngroupTab { tab: tab_index }),
+            ID_TAB_CLOSE => Some(ShellMenuResult::CloseTab(tab_index)),
+            command if command >= ID_TAB_GROUP_BASE => Some(ShellMenuResult::AssignGroup {
+                tab: tab_index,
+                group: (command - ID_TAB_GROUP_BASE) as usize,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn open_group_menu(&self, group_index: usize) -> Option<ShellMenuResult> {
         let group = lock(&self.context.model).groups.get(group_index)?.clone();
         let mut entries = vec![
@@ -964,7 +1025,7 @@ fn initials_for(name: &str) -> String {
 fn settings_entry() -> MenuEntry {
     MenuEntry::Action {
         id: ID_SETTINGS,
-        label: "Paramètres de l’application".to_owned(),
+        label: "Application de bureau".to_owned(),
         icon: Some("\u{E713}"),
     }
 }
@@ -1185,6 +1246,8 @@ fn anchor_matches(open: &ShellAction, hit: &ShellAction) -> bool {
         return true;
     }
     match (open, hit) {
+        (ShellAction::OpenTabMenu(tab), ShellAction::ActivateTab(index))
+        | (ShellAction::OpenTabMenu(tab), ShellAction::CloseTab(index)) => tab == index,
         (ShellAction::OpenGroupMenu(group), ShellAction::ToggleGroup(index)) => group == index,
         _ => false,
     }
@@ -1197,7 +1260,10 @@ unsafe fn show_custom_menu(
     entries: Vec<MenuEntry>,
 ) -> Option<u32> {
     unsafe {
-        let left_aligned = matches!(open_action, ShellAction::OpenGroupMenu(_));
+        let left_aligned = matches!(
+            open_action,
+            ShellAction::OpenTabMenu(_) | ShellAction::OpenGroupMenu(_)
+        );
         let (palette, scale, anchor) = {
             let palette = lock(&owner_context.model).theme.palette();
             let ui = lock(&owner_context.ui);
@@ -1787,6 +1853,21 @@ unsafe extern "system" fn window_proc(
                     let _ = context
                         .events
                         .send(ShellEvent::Action(ShellAction::CloseTab(index)));
+                    let _ = context.wake.send_event(());
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP_MSG => {
+                let (x, y) = mouse_position(lparam);
+                let action = hit_test(context, x, y).and_then(|hit| match hit.action {
+                    ShellAction::ActivateTab(index) | ShellAction::CloseTab(index) => {
+                        Some(ShellAction::OpenTabMenu(index))
+                    }
+                    ShellAction::ToggleGroup(group) => Some(ShellAction::OpenGroupMenu(group)),
+                    _ => None,
+                });
+                if let Some(action) = action {
+                    let _ = context.events.send(ShellEvent::Action(action));
                     let _ = context.wake.send_event(());
                 }
                 LRESULT(0)
@@ -2750,12 +2831,12 @@ mod tests {
     #[test]
     fn app_settings_route_selects_the_application_face() {
         assert_eq!(
-            route_title("/settings?tab=app"),
-            "Paramètres de l’application"
+            route_title("/settings?tab=desktop"),
+            "Application de bureau"
         );
         assert_eq!(route_title("/settings"), "Réglages");
-        let model = ShellModel::new(status("/settings?tab=app", true));
-        assert_eq!(model.tabs[0].title, "Paramètres de l’application");
+        let model = ShellModel::new(status("/settings?tab=desktop", true));
+        assert_eq!(model.tabs[0].title, "Application de bureau");
     }
 
     #[test]
@@ -2774,7 +2855,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(settings.len(), 1);
-            assert_eq!(settings[0], (ID_SETTINGS, "Paramètres de l’application"));
+            assert_eq!(settings[0], (ID_SETTINGS, "Application de bureau"));
             for entry in entries {
                 if let MenuEntry::Action { label, .. } = entry {
                     let lower = label.to_lowercase();
@@ -2791,7 +2872,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_group_actions_live_in_the_left_click_overflow_menu() {
+    fn tab_and_group_actions_are_available_in_overflow_and_right_click_menus() {
         let mut model = ShellModel::new(status("/dashboard", true));
         model.new_tab();
         let entries = active_tab_menu_entries(&model);
@@ -2857,19 +2938,19 @@ mod tests {
         model.new_tab();
         model.apply_status(status("/products", true));
         model.new_tab();
-        model.apply_status(status("/settings?tab=app", true));
+        model.apply_status(status("/settings?tab=desktop", true));
         assert_eq!(
             model
                 .tabs
                 .iter()
                 .map(|tab| tab.path.as_str())
                 .collect::<Vec<_>>(),
-            vec!["/dashboard", "/products", "/settings?tab=app"]
+            vec!["/dashboard", "/products", "/settings?tab=desktop"]
         );
         assert!(model.move_tab(0, 3));
         assert_eq!(model.active, 1);
         assert_eq!(model.tabs[0].path, "/products");
-        assert_eq!(model.tabs[1].path, "/settings?tab=app");
+        assert_eq!(model.tabs[1].path, "/settings?tab=desktop");
         assert_eq!(model.tabs[2].path, "/dashboard");
         model.activate_tab(0);
         assert!(model.move_tab(0, 2));

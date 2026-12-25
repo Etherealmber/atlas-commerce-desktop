@@ -306,8 +306,13 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     if (document.querySelector("#atlas-desktop-tabs, #atlas-desktop-settings, .atlas-desktop-chrome-menu")) throw new Error("js_chrome_still_injected");
     await waitFor(() => {
       const dock = document.querySelector(".ac-desktop-dock");
-      return dock && !document.documentElement.classList.contains("atlas-native-shell") && getComputedStyle(dock).display !== "none";
-    }, 5000, "web_floating_topbar_restored");
+      const root = document.documentElement;
+      return dock
+        && window.__atlasDesktopHost?.nativeShell === true
+        && root.classList.contains("atlas-native-shell")
+        && root.getAttribute("data-atlas-native-shell") === "true"
+        && getComputedStyle(dock).display !== "none";
+    }, 5000, "web_floating_topbar_under_native_shell");
     const initialDesktopSettings = await window.atlasDesktop.getDesktopSettings();
     if (!initialDesktopSettings || typeof initialDesktopSettings.currentVersion !== "string" || !initialDesktopSettings.phase) throw new Error("desktop_settings_state_missing");
     const autoDownloadOn = await window.atlasDesktop.setAutoDownload(true);
@@ -320,16 +325,16 @@ const SMOKE_AUTH_SCRIPT: &str = r##"
     if (autoDownloadOff?.autoDownload) throw new Error("desktop_auto_download_off_failed");
     if (!window.atlasDesktop.getDesktopSettings || !window.atlasDesktop.checkForUpdate || !window.atlasDesktop.installUpdate) throw new Error("desktop_update_actions_missing");
     const routeBeforeAppSettings = location.pathname + location.search;
-    window.history.pushState(null, "", "/settings?tab=app");
+    window.history.pushState(null, "", "/settings?tab=desktop");
     window.dispatchEvent(new PopStateEvent("popstate"));
     const appSettings = await waitFor(() => {
       const panel = document.querySelector('[data-atlas-desktop-settings="true"]');
       return panel && panel.textContent?.includes("Télécharger automatiquement") ? panel : null;
     }, 12000, "desktop_app_settings_visible");
     if (!appSettings.offsetParent) throw new Error("desktop_app_settings_hidden");
-    if (!appSettings.textContent?.includes("Paramètres de l’application") || !appSettings.textContent?.includes("Télécharger automatiquement")) throw new Error("desktop_app_settings_content_missing");
+    if (!appSettings.textContent?.includes("Application de bureau") || !appSettings.textContent?.includes("Télécharger automatiquement")) throw new Error("desktop_app_settings_content_missing");
     if (appSettings.querySelectorAll('input[type="checkbox"]').length < 5 || !appSettings.querySelector('select[aria-label="Page d’ouverture d’un nouvel onglet"]')) throw new Error("desktop_app_settings_controls_missing");
-    if (!document.querySelector('[data-atlas-settings-panel="app"]')) throw new Error("desktop_app_settings_panel_not_active");
+    if (!document.querySelector('[data-atlas-settings-panel="desktop"]')) throw new Error("desktop_app_settings_panel_not_active");
     window.history.pushState(null, "", routeBeforeAppSettings);
     window.dispatchEvent(new PopStateEvent("popstate"));
     await waitFor(() => location.pathname + location.search === routeBeforeAppSettings, 10000, "desktop_leave_app_settings");
@@ -462,7 +467,11 @@ fn asset_response(
     // The local desktop origin is already offline-capable. Leaving the web
     // PWA service worker active can intercept later navigations with its
     // cached "Offline" fallback on custom-scheme origins, so it is disabled.
-    if path == "/sw.js" || path == "/service-worker.js" {
+    let path_without_query = path.split('?').next().unwrap_or(path);
+    if matches!(
+        path_without_query,
+        "/sw.js" | "/service-worker.js" | "/registerSW.js"
+    ) {
         return plain_error(StatusCode::NOT_FOUND, "Not found");
     }
     match bundle.get(path) {
@@ -781,6 +790,11 @@ fn handle_native_action(
                 handle_native_menu(result, webview, shell);
             }
         }
+        ShellAction::OpenTabMenu(index) => {
+            if let Some(result) = shell.open_tab_menu(index) {
+                handle_native_menu(result, webview, shell);
+            }
+        }
         ShellAction::ToggleGroup(group) => {
             shell.toggle_group(group);
         }
@@ -933,12 +947,30 @@ pub fn run_with_bridge(
 
     let asset_bundle = Arc::clone(&bundle);
     let csp_server_url = server_url.to_owned();
-    // The native toolbar is a Windows Win32 shell. The web core's floating
-    // top bar stays visible below it, so the old single-topbar class is not
-    // applied. macOS/browser keep the same web bar without native chrome.
+    // The native toolbar is a Windows Win32 shell. The web core owns the
+    // rail-only presentation behind this marker while keeping the floating
+    // web top bar visible below the native chrome. macOS/browser do not get
+    // the marker and keep their normal web layout.
     let base_script = if cfg!(target_os = "windows") {
+        // The initialization script is re-injected on every navigation. Only
+        // expose the launch-time session bootstrap once per WebView tab;
+        // otherwise a full reload after logout would resurrect a stale
+        // authenticated projection and fight the bridge's live session.
+        let bootstrap_script = format!(
+            r#"(() => {{
+  try {{
+    const key = "atlas-desktop-bootstrap-consumed";
+    if (!sessionStorage.getItem(key)) {{
+      window.__atlasDesktopSession = {bootstrap};
+      sessionStorage.setItem(key, "1");
+    }}
+  }} catch {{
+    window.__atlasDesktopSession = {bootstrap};
+  }}
+}})();"#
+        );
         format!(
-            "window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
+            "window.__atlasDesktopHost = {{ nativeShell: true }};\n{bootstrap_script}\n{BRIDGE_INIT_SCRIPT}\n{SHELL_STATE_SCRIPT}"
         )
     } else {
         format!("window.__atlasDesktopSession = {bootstrap};\n{BRIDGE_INIT_SCRIPT}")
@@ -1329,6 +1361,8 @@ mod tests {
         assert!(native.contains("DrawTextW"));
         assert!(native.contains("AtlasNativeShellMenu"));
         assert!(native.contains("unsafe extern \"system\" fn menu_window_proc"));
+        assert!(native.contains("WM_RBUTTONUP_MSG"));
+        assert!(native.contains("pub fn open_tab_menu"));
         assert!(!native.contains("TrackPopupMenu"));
         assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-state"));
         assert!(!SHELL_STATE_SCRIPT.contains("createElement"));

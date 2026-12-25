@@ -59,6 +59,14 @@ impl ApiClient {
         self.get_data("/api/auth/me").await
     }
 
+    /// `POST /api/auth/logout` — revoke the current server session when possible.
+    pub async fn logout(&self) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .post_json("/api/auth/logout", &serde_json::json!({}))
+            .await?;
+        Ok(())
+    }
+
     /// `PATCH /api/auth/me` — editable profile fields only. The worker
     /// rejects role, username and password changes on this endpoint.
     pub async fn update_me(&self, patch: &MeUpdate) -> Result<Me, ApiError> {

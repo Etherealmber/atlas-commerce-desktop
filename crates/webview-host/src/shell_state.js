@@ -13,7 +13,9 @@
       };
     } catch { return fallback; }
   };
-  const hideSidebarChrome = () => {
+  // Desktop rail presentation until the web-core desktop-host rules win the
+  // legacy sidebar specificity stack.
+  const applyRailChrome = () => {
     try {
       for (const el of document.querySelectorAll(".ac-sidebar .logo, .ac-sidebar .sidebar-settings-nav")) {
         if (el.style.getPropertyValue("display") !== "none" || el.style.getPropertyPriority("display") !== "important") {
@@ -21,20 +23,19 @@
         }
       }
       const rail = document.querySelector(".ac-sidebar");
-      if (rail) {
-        const centered = [
-          ["top", "50%"],
-          ["bottom", "auto"],
-          ["height", "auto"],
-          ["max-height", "calc(100vh - 96px)"],
-          ["transform", "translateY(-50%)"],
-          ["margin-top", "0"],
-          ["margin-bottom", "0"],
-        ];
-        for (const [name, value] of centered) {
-          if (rail.style.getPropertyValue(name) !== value || rail.style.getPropertyPriority(name) !== "important") {
-            rail.style.setProperty(name, value, "important");
-          }
+      if (!rail) return;
+      const centered = [
+        ["top", "50%"],
+        ["bottom", "auto"],
+        ["height", "auto"],
+        ["max-height", "calc(100vh - 96px)"],
+        ["transform", "translateY(-50%)"],
+        ["margin-top", "0"],
+        ["margin-bottom", "0"],
+      ];
+      for (const [name, value] of centered) {
+        if (rail.style.getPropertyValue(name) !== value || rail.style.getPropertyPriority(name) !== "important") {
+          rail.style.setProperty(name, value, "important");
         }
       }
     } catch { /* rail-only chrome is best effort */ }
@@ -42,10 +43,7 @@
   const report = () => {
     try {
       const root = document.documentElement;
-      // The floating web top bar is intentionally restored below the native
-      // Atlas chrome; keep the old single-topbar class off the document.
-      root.classList.remove("atlas-native-shell");
-      hideSidebarChrome();
+      applyRailChrome();
       const name = (localStorage.getItem("stock_display_name") || localStorage.getItem("stock_auth_user") || "").trim();
       const authenticated = !!document.querySelector(".ac-topbar-user-btn") || !!localStorage.getItem("stock_auth_user");
       const state = {
