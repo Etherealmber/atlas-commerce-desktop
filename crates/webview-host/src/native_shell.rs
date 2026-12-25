@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tao::event_loop::EventLoopProxy;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt,
     CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreatePen, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
@@ -35,10 +35,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MSG, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS,
-    WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATEAPP, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+    WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -54,6 +54,13 @@ const ID_HOME: u32 = 102;
 const ID_SETTINGS: u32 = 103;
 const ID_RELOAD: u32 = 104;
 const ID_LOGOUT: u32 = 115;
+const ID_ADD_ACCOUNT: u32 = 116;
+const ID_LANGUAGE: u32 = 117;
+const ID_COPY_USERNAME: u32 = 118;
+const ID_COOKIE_PREFS: u32 = 119;
+const ID_LANGUAGE_BASE: u32 = 130;
+const ID_CANCEL_LOGOUT: u32 = 150;
+const ID_CONFIRM_LOGOUT: u32 = 151;
 const ID_ACTIVE_NEW_GROUP: u32 = 400;
 const ID_ACTIVE_UNGROUP: u32 = 401;
 const ID_ACTIVE_GROUP_MENU: u32 = 402;
@@ -71,6 +78,7 @@ const ID_NOTIF_BASE: u32 = 600;
 pub(crate) const SETTINGS_ROUTE: &str = "/settings?tab=desktop";
 const MENU_WIDTH_LOGICAL: f64 = 276.0;
 const NOTIFICATIONS_MENU_WIDTH_LOGICAL: f64 = 318.0;
+const ACCOUNT_MENU_WIDTH_LOGICAL: f64 = 304.0;
 const MENU_RADIUS_LOGICAL: f64 = 12.0;
 
 const HIT_TAB_BASE: u32 = 1;
@@ -88,6 +96,7 @@ const HIT_MAXIMIZE_WINDOW: u32 = 2009;
 const HIT_CLOSE_WINDOW: u32 = 2010;
 const HIT_SEARCH: u32 = 2011;
 const HIT_NOTIFICATIONS: u32 = 2012;
+const HIT_LOGIN_LANGUAGE: u32 = 2013;
 const HIT_GROUP_BASE: u32 = 5000;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
@@ -230,6 +239,10 @@ pub struct ShellStatus {
     #[serde(default)]
     pub role: String,
     #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
     pub authenticated: bool,
     #[serde(default)]
     pub prefs: ShellPreferences,
@@ -242,6 +255,8 @@ impl Default for ShellStatus {
             theme: "light".to_owned(),
             name: String::new(),
             role: String::new(),
+            username: String::new(),
+            lang: "fr".to_owned(),
             authenticated: false,
             prefs: ShellPreferences::default(),
         }
@@ -308,6 +323,7 @@ pub struct ShellModel {
     pub status: ShellStatus,
     pub theme: ShellTheme,
     pub visible: bool,
+    pub minimal: bool,
     pub tabs: Vec<ShellTab>,
     pub active: usize,
     pub groups: Vec<TabGroup>,
@@ -321,6 +337,7 @@ impl ShellModel {
             status: ShellStatus::default(),
             theme: ShellTheme::default(),
             visible: false,
+            minimal: false,
             tabs: Vec::new(),
             active: 0,
             groups: Vec::new(),
@@ -335,17 +352,25 @@ impl ShellModel {
     /// toolbar visibility changed and the WebView bounds must be re-laid-out.
     pub fn apply_status(&mut self, status: ShellStatus) -> bool {
         let was_visible = self.visible;
+        let was_minimal = self.minimal;
         self.theme = ShellTheme::from_label(&status.theme);
         let path = status.path.clone();
-        let visible = !is_chrome_hidden_route(&path);
+        let minimal = is_chrome_hidden_route(&path);
         self.status = status;
-        if !visible {
-            self.visible = false;
+        if minimal {
+            // Public/auth pages keep an in-shell minimal title bar so the
+            // frameless window always has its window controls.
+            // The Atlas auth surface is always dark; match it before the web
+            // theme attribute settles.
+            self.theme = ShellTheme::Dark;
+            self.visible = true;
+            self.minimal = true;
             self.tabs.clear();
             self.active = 0;
             self.groups.clear();
-            return was_visible != self.visible;
+            return was_visible != self.visible || was_minimal != self.minimal;
         }
+        self.minimal = false;
         let title = route_title(&path);
         let group = self
             .tabs
@@ -363,7 +388,7 @@ impl ShellModel {
             self.tabs[self.active] = tab;
         }
         self.visible = true;
-        was_visible != self.visible
+        was_visible != self.visible || was_minimal != self.minimal
     }
 
     pub fn new_tab(&mut self) -> String {
@@ -612,6 +637,7 @@ pub enum ShellAction {
     Search,
     Notifications,
     OpenNotifications,
+    OpenLanguages,
     CloseActiveTab,
     SelectNextTab,
     SelectPreviousTab,
@@ -632,6 +658,9 @@ pub enum ShellMenuResult {
     Navigate(String),
     Reload,
     Logout,
+    CopyText(String),
+    OpenCookiePreferences,
+    SetLanguage(String),
     CreateGroup { tab: usize },
     AssignGroup { tab: usize, group: usize },
     UngroupTab { tab: usize },
@@ -746,6 +775,19 @@ impl NativeShell {
 
     pub fn visible(&self) -> bool {
         lock(&self.context.model).visible
+    }
+
+    pub fn theme(&self) -> ShellTheme {
+        lock(&self.context.model).theme
+    }
+
+    pub fn background_rgb(&self) -> (u8, u8, u8) {
+        let background = lock(&self.context.model).theme.palette().background.0;
+        (
+            (background & 0xff) as u8,
+            ((background >> 8) & 0xff) as u8,
+            ((background >> 16) & 0xff) as u8,
+        )
     }
 
     pub fn tab_count(&self) -> usize {
@@ -977,7 +1019,7 @@ impl NativeShell {
             (model.status.clone(), model.avatar.clone())
         };
         let mut entries = profile_menu_entries(&status);
-        if let Some(MenuEntry::Header {
+        if let Some(MenuEntry::AccountHeader {
             avatar: header_avatar,
             ..
         }) = entries.first_mut()
@@ -987,7 +1029,100 @@ impl NativeShell {
         let command = unsafe {
             show_custom_menu(self.hwnd, &self.context, ShellAction::OpenProfile, entries)
         }?;
+        if command == ID_LANGUAGE {
+            return self.open_language_menu(ShellAction::OpenProfile);
+        }
+        if command == ID_COPY_USERNAME {
+            let username = if status.username.trim().is_empty() {
+                status.name.clone()
+            } else {
+                status.username.clone()
+            };
+            return Some(ShellMenuResult::CopyText(username));
+        }
+        if command == ID_LOGOUT {
+            return self.open_logout_confirm_menu();
+        }
         menu_result(command)
+    }
+
+    pub fn open_logout_confirm_menu(&self) -> Option<ShellMenuResult> {
+        let entries = vec![
+            MenuEntry::Header {
+                initials: "!".to_owned(),
+                title: "Se déconnecter ?".to_owned(),
+                subtitle: "La session actuelle sera fermée.".to_owned(),
+                avatar: None,
+            },
+            MenuEntry::Separator,
+            MenuEntry::AccountAction {
+                id: ID_CANCEL_LOGOUT,
+                title: "Annuler".to_owned(),
+                subtitle: "Rester connecté".to_owned(),
+                glyph: "\u{E711}",
+                danger: false,
+                chevron: false,
+            },
+            MenuEntry::AccountAction {
+                id: ID_CONFIRM_LOGOUT,
+                title: "Se déconnecter".to_owned(),
+                subtitle: "Les données du serveur sont conservées".to_owned(),
+                glyph: "\u{E7E8}",
+                danger: true,
+                chevron: false,
+            },
+        ];
+        let command = unsafe {
+            show_custom_menu(self.hwnd, &self.context, ShellAction::OpenProfile, entries)
+        }?;
+        (command == ID_CONFIRM_LOGOUT).then_some(ShellMenuResult::Logout)
+    }
+
+    pub fn open_language_menu(&self, anchor: ShellAction) -> Option<ShellMenuResult> {
+        let current = lock(&self.context.model).status.lang.clone();
+        let entries = vec![
+            MenuEntry::Header {
+                initials: "L".to_owned(),
+                title: "Langue".to_owned(),
+                subtitle: "Choisissez la langue de l’interface".to_owned(),
+                avatar: None,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Action {
+                id: ID_LANGUAGE_BASE,
+                label: if current == "fr" {
+                    "✓ Français".to_owned()
+                } else {
+                    "Français".to_owned()
+                },
+                icon: None,
+            },
+            MenuEntry::Action {
+                id: ID_LANGUAGE_BASE + 1,
+                label: if current == "en" {
+                    "✓ English".to_owned()
+                } else {
+                    "English".to_owned()
+                },
+                icon: None,
+            },
+            MenuEntry::Action {
+                id: ID_LANGUAGE_BASE + 2,
+                label: if current == "ar" {
+                    "✓ العربية".to_owned()
+                } else {
+                    "العربية".to_owned()
+                },
+                icon: None,
+            },
+        ];
+        let command = unsafe { show_custom_menu(self.hwnd, &self.context, anchor, entries) }?;
+        match command {
+            ID_LANGUAGE_BASE => Some(ShellMenuResult::SetLanguage("fr".to_owned())),
+            id if id == ID_LANGUAGE_BASE + 1 => Some(ShellMenuResult::SetLanguage("en".to_owned())),
+            id if id == ID_LANGUAGE_BASE + 2 => Some(ShellMenuResult::SetLanguage("ar".to_owned())),
+            _ => None,
+        }
     }
 
     pub fn open_notifications_menu(&self) -> Option<ShellMenuResult> {
@@ -1181,6 +1316,11 @@ enum MenuEntry {
         initials: String,
         avatar: Option<BitmapImage>,
     },
+    AccountHeader {
+        title: String,
+        role: String,
+        avatar: Option<BitmapImage>,
+    },
     NotificationsHeader {
         badge: String,
         active: bool,
@@ -1191,6 +1331,14 @@ enum MenuEntry {
         subtitle: String,
         glyph: &'static str,
         tone: NotificationTone,
+    },
+    AccountAction {
+        id: u32,
+        title: String,
+        subtitle: String,
+        glyph: &'static str,
+        danger: bool,
+        chevron: bool,
     },
     Action {
         id: u32,
@@ -1211,6 +1359,24 @@ fn initials_for(name: &str) -> String {
         "A".to_owned()
     } else {
         initials
+    }
+}
+
+fn role_label(role: &str) -> String {
+    match role.to_lowercase().as_str() {
+        "owner" => "Propriétaire".to_owned(),
+        "admin" => "Admin".to_owned(),
+        "secretaire" => "Secrétaire".to_owned(),
+        "stock" => "Magasinier".to_owned(),
+        _ => "Utilisateur".to_owned(),
+    }
+}
+
+fn language_label(language: &str) -> &'static str {
+    match language.to_lowercase().as_str() {
+        "en" => "English",
+        "ar" => "العربية",
+        _ => "Français",
     }
 }
 
@@ -1299,27 +1465,71 @@ fn profile_menu_entries(status: &ShellStatus) -> Vec<MenuEntry> {
     } else {
         status.name.clone()
     };
-    let subtitle = if status.role.trim().is_empty() {
+    let role = if status.role.trim().is_empty() {
         "Session Atlas".to_owned()
     } else {
-        status.role.clone()
+        role_label(&status.role)
     };
-    vec![
-        MenuEntry::Header {
-            initials: initials_for(&name),
-            title: name,
-            subtitle,
-            avatar: None,
+    let mut entries = vec![MenuEntry::AccountHeader {
+        title: name,
+        role,
+        avatar: None,
+    }];
+    if status.path != "/dashboard" {
+        entries.push(MenuEntry::AccountAction {
+            id: ID_HOME,
+            title: "Tableau de bord".to_owned(),
+            subtitle: "Ouvrir l’espace de travail".to_owned(),
+            glyph: "\u{E80F}",
+            danger: false,
+            chevron: true,
+        });
+    }
+    entries.extend([
+        MenuEntry::AccountAction {
+            id: ID_ADD_ACCOUNT,
+            title: "Ajouter un compte".to_owned(),
+            subtitle: "Se connecter avec un autre compte".to_owned(),
+            glyph: "\u{E710}",
+            danger: false,
+            chevron: true,
         },
         MenuEntry::Separator,
-        settings_entry(),
+        MenuEntry::AccountAction {
+            id: ID_LANGUAGE,
+            title: "Langue".to_owned(),
+            subtitle: language_label(&status.lang).to_owned(),
+            glyph: "\u{E774}",
+            danger: false,
+            chevron: true,
+        },
+        MenuEntry::AccountAction {
+            id: ID_COPY_USERNAME,
+            title: "Copier mon identifiant".to_owned(),
+            subtitle: "Identifiant du compte actuel".to_owned(),
+            glyph: "\u{E8C8}",
+            danger: false,
+            chevron: false,
+        },
+        MenuEntry::AccountAction {
+            id: ID_COOKIE_PREFS,
+            title: "Préférences cookies".to_owned(),
+            subtitle: "Gérer mes choix".to_owned(),
+            glyph: "\u{E72E}",
+            danger: false,
+            chevron: true,
+        },
         MenuEntry::Separator,
-        MenuEntry::Action {
+        MenuEntry::AccountAction {
             id: ID_LOGOUT,
-            label: "Fermer la session".to_owned(),
-            icon: None,
+            title: "Déconnexion".to_owned(),
+            subtitle: "Terminer la session".to_owned(),
+            glyph: "\u{E7E8}",
+            danger: true,
+            chevron: false,
         },
-    ]
+    ]);
+    entries
 }
 
 fn menu_result(command: u32) -> Option<ShellMenuResult> {
@@ -1330,6 +1540,8 @@ fn menu_result(command: u32) -> Option<ShellMenuResult> {
         ID_SETTINGS => Some(ShellMenuResult::Navigate(SETTINGS_ROUTE.to_owned())),
         ID_RELOAD => Some(ShellMenuResult::Reload),
         ID_LOGOUT => Some(ShellMenuResult::Logout),
+        ID_ADD_ACCOUNT => Some(ShellMenuResult::Logout),
+        ID_COOKIE_PREFS => Some(ShellMenuResult::OpenCookiePreferences),
         _ => None,
     }
 }
@@ -1356,15 +1568,20 @@ impl MenuContext {
                 .any(|entry| matches!(entry, MenuEntry::NotificationsHeader { .. }))
             {
                 NOTIFICATIONS_MENU_WIDTH_LOGICAL
+            } else if entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    MenuEntry::AccountHeader { .. } | MenuEntry::AccountAction { .. }
+                )
+            }) {
+                ACCOUNT_MENU_WIDTH_LOGICAL
             } else {
                 MENU_WIDTH_LOGICAL
             },
             scale,
         );
         let (item_rects, height) = layout_menu_items(&entries, width, scale);
-        let selected = entries
-            .iter()
-            .position(|entry| matches!(entry, MenuEntry::Action { .. }));
+        let selected = entries.iter().position(entry_is_actionable);
         Self {
             entries,
             palette,
@@ -1412,8 +1629,11 @@ impl MenuContext {
     }
 
     fn choose_selected(&mut self) {
-        if let Some(MenuEntry::Action { id, .. } | MenuEntry::Notification { id, .. }) =
-            self.selected.and_then(|index| self.entries.get(index))
+        if let Some(
+            MenuEntry::Action { id, .. }
+            | MenuEntry::Notification { id, .. }
+            | MenuEntry::AccountAction { id, .. },
+        ) = self.selected.and_then(|index| self.entries.get(index))
         {
             self.result = Some(*id);
             self.closed = true;
@@ -1424,7 +1644,7 @@ impl MenuContext {
 fn entry_is_actionable(entry: &MenuEntry) -> bool {
     matches!(
         entry,
-        MenuEntry::Action { .. } | MenuEntry::Notification { .. }
+        MenuEntry::Action { .. } | MenuEntry::Notification { .. } | MenuEntry::AccountAction { .. }
     )
 }
 
@@ -1437,8 +1657,10 @@ fn layout_menu_items(entries: &[MenuEntry], width: i32, scale: f64) -> (Vec<RECT
     for entry in entries {
         let height = match entry {
             MenuEntry::Header { .. } => px(62.0, scale),
+            MenuEntry::AccountHeader { .. } => px(82.0, scale),
             MenuEntry::NotificationsHeader { .. } => px(54.0, scale),
             MenuEntry::Notification { .. } => px(58.0, scale),
+            MenuEntry::AccountAction { .. } => px(52.0, scale),
             MenuEntry::Action { .. } => px(34.0, scale),
             MenuEntry::Separator => px(9.0, scale),
         };
@@ -1605,6 +1827,10 @@ unsafe extern "system" fn menu_window_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let context = &mut *raw;
+        if menu_should_dismiss(msg, wparam.0) {
+            context.closed = true;
+            return LRESULT(0);
+        }
         match msg {
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
@@ -1625,7 +1851,9 @@ unsafe extern "system" fn menu_window_proc(
                 let (x, y) = mouse_position(lparam);
                 if let Some(index) = context.action_at(x, y) {
                     match &context.entries[index] {
-                        MenuEntry::Action { id, .. } | MenuEntry::Notification { id, .. } => {
+                        MenuEntry::Action { id, .. }
+                        | MenuEntry::Notification { id, .. }
+                        | MenuEntry::AccountAction { id, .. } => {
                             context.result = Some(*id);
                         }
                         _ => {}
@@ -1677,6 +1905,21 @@ fn notification_tone_colors(tone: NotificationTone, palette: Palette) -> (COLORR
     }
 }
 
+fn menu_should_dismiss(msg: u32, wparam: usize) -> bool {
+    // Windows delivers transient focus/capture messages while the popup is
+    // being created, so those must not close it. App deactivation is the
+    // reliable top-level lifecycle signal.
+    msg == WM_ACTIVATEAPP && wparam == 0
+}
+
+fn danger_color(palette: Palette) -> COLORREF {
+    if palette.paper == color(24, 24, 27) {
+        color(248, 113, 113)
+    } else {
+        color(185, 28, 28)
+    }
+}
+
 unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
     unsafe {
         let mut paint_struct = PAINTSTRUCT::default();
@@ -1706,10 +1949,112 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
             &border,
             px(MENU_RADIUS_LOGICAL, scale),
             palette.line,
+            px(1.0, scale).max(1),
         );
         for (index, entry) in context.entries.iter().enumerate() {
             let rect = context.item_rects[index];
             match entry {
+                MenuEntry::AccountHeader {
+                    title,
+                    role,
+                    avatar: header_avatar,
+                } => {
+                    let avatar = px(42.0, scale);
+                    let avatar_rect = RECT {
+                        left: rect.left + px(12.0, scale),
+                        top: rect.top + (rect.bottom - rect.top - avatar) / 2,
+                        right: rect.left + px(12.0, scale) + avatar,
+                        bottom: rect.top + (rect.bottom - rect.top - avatar) / 2 + avatar,
+                    };
+                    if let Some(avatar_image) = header_avatar {
+                        let saved = SaveDC(memory);
+                        if saved != 0 {
+                            let region = CreateRoundRectRgn(
+                                avatar_rect.left,
+                                avatar_rect.top,
+                                avatar_rect.right + 1,
+                                avatar_rect.bottom + 1,
+                                avatar,
+                                avatar,
+                            );
+                            let _ = SelectClipRgn(memory, Some(region));
+                            stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
+                            let _ = RestoreDC(memory, saved);
+                            let _ = DeleteObject(HGDIOBJ(region.0));
+                        } else {
+                            stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
+                        }
+                        rounded_stroke(
+                            memory,
+                            &avatar_rect,
+                            avatar / 2,
+                            palette.line,
+                            px(1.0, scale).max(1),
+                        );
+                    } else {
+                        rounded_fill(memory, &avatar_rect, avatar / 2, palette.hover);
+                        rounded_stroke(
+                            memory,
+                            &avatar_rect,
+                            avatar / 2,
+                            palette.line,
+                            px(1.0, scale).max(1),
+                        );
+                        text(
+                            memory,
+                            &initials_for(title),
+                            &avatar_rect,
+                            fonts.semibold,
+                            palette.ink,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                    let content_left = avatar_rect.right + px(12.0, scale);
+                    let hello_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(8.0, scale),
+                        right: rect.right - px(12.0, scale),
+                        bottom: rect.top + px(26.0, scale),
+                    };
+                    text(
+                        memory,
+                        "Bonjour",
+                        &hello_rect,
+                        fonts.caption,
+                        palette.muted,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let name_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(23.0, scale),
+                        right: rect.right - px(12.0, scale),
+                        bottom: rect.top + px(48.0, scale),
+                    };
+                    text(
+                        memory,
+                        title,
+                        &name_rect,
+                        fonts.semibold,
+                        palette.ink,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let role_width = text_width(memory, role, fonts.caption) + px(20.0, scale);
+                    let role_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(49.0, scale),
+                        right: content_left + role_width,
+                        bottom: rect.top + px(71.0, scale),
+                    };
+                    rounded_fill(memory, &role_rect, px(10.0, scale), palette.hover);
+                    text(
+                        memory,
+                        role,
+                        &role_rect,
+                        fonts.caption,
+                        palette.ink,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
                 MenuEntry::NotificationsHeader { badge, active } => {
                     let badge_width = text_width(memory, badge, fonts.caption) + px(18.0, scale);
                     let badge_rect = RECT {
@@ -1861,10 +2206,22 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                         } else {
                             stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
                         }
-                        rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
+                        rounded_stroke(
+                            memory,
+                            &avatar_rect,
+                            avatar / 2,
+                            palette.line,
+                            px(1.0, scale).max(1),
+                        );
                     } else {
                         rounded_fill(memory, &avatar_rect, avatar / 2, palette.hover);
-                        rounded_stroke(memory, &avatar_rect, avatar / 2, palette.line);
+                        rounded_stroke(
+                            memory,
+                            &avatar_rect,
+                            avatar / 2,
+                            palette.line,
+                            px(1.0, scale).max(1),
+                        );
                         text(
                             memory,
                             initials,
@@ -1903,6 +2260,94 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                         palette.muted,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
+                }
+                MenuEntry::AccountAction {
+                    title,
+                    subtitle,
+                    glyph,
+                    danger,
+                    chevron,
+                    ..
+                } => {
+                    let active = (context.keyboard_focus && context.selected == Some(index))
+                        || context.hovered == Some(index);
+                    let inset = RECT {
+                        left: rect.left + px(1.0, scale),
+                        top: rect.top + px(1.0, scale),
+                        right: rect.right - px(1.0, scale),
+                        bottom: rect.bottom - px(1.0, scale),
+                    };
+                    if active {
+                        rounded_fill(memory, &inset, px(8.0, scale), palette.hover);
+                    }
+                    let icon_size = px(32.0, scale);
+                    let icon_rect = RECT {
+                        left: rect.left + px(12.0, scale),
+                        top: rect.top + (rect.bottom - rect.top - icon_size) / 2,
+                        right: rect.left + px(12.0, scale) + icon_size,
+                        bottom: rect.top + (rect.bottom - rect.top - icon_size) / 2 + icon_size,
+                    };
+                    rounded_fill(memory, &icon_rect, icon_size / 2, palette.hover);
+                    let foreground = if *danger {
+                        danger_color(palette)
+                    } else if active {
+                        palette.ink
+                    } else {
+                        palette.muted
+                    };
+                    text(
+                        memory,
+                        glyph,
+                        &icon_rect,
+                        fonts.icons,
+                        foreground,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let content_left = icon_rect.right + px(12.0, scale);
+                    let title_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(7.0, scale),
+                        right: rect.right - px(32.0, scale),
+                        bottom: rect.top + px(29.0, scale),
+                    };
+                    text(
+                        memory,
+                        title,
+                        &title_rect,
+                        fonts.semibold,
+                        if *danger { foreground } else { palette.ink },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let subtitle_rect = RECT {
+                        left: content_left,
+                        top: rect.top + px(27.0, scale),
+                        right: rect.right - px(32.0, scale),
+                        bottom: rect.bottom - px(6.0, scale),
+                    };
+                    text(
+                        memory,
+                        subtitle,
+                        &subtitle_rect,
+                        fonts.caption,
+                        palette.muted,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    if *chevron {
+                        let chevron_rect = RECT {
+                            left: rect.right - px(30.0, scale),
+                            top: rect.top,
+                            right: rect.right - px(8.0, scale),
+                            bottom: rect.bottom,
+                        };
+                        text(
+                            memory,
+                            "\u{E76C}",
+                            &chevron_rect,
+                            fonts.icons,
+                            palette.muted,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
                 }
                 MenuEntry::Action { label, icon, .. } => {
                     let active = (context.keyboard_focus && context.selected == Some(index))
@@ -2355,6 +2800,15 @@ fn shortcut_action(key: u16, ctrl: bool, alt: bool, shift: bool) -> Option<Shell
     None
 }
 
+fn action_button_rect(action_x: i32, button_top: i32, button_size: i32) -> RECT {
+    RECT {
+        left: action_x,
+        top: button_top,
+        right: action_x + button_size,
+        bottom: button_top + button_size,
+    }
+}
+
 fn hit_test(context: &ToolbarContext, x: i32, y: i32) -> Option<HitRegion> {
     lock(&context.ui)
         .hits
@@ -2465,8 +2919,8 @@ unsafe fn rounded_fill(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF) {
     }
 }
 
-unsafe fn rounded_stroke(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF) {
-    unsafe { rounded_stroke_width(hdc, rect, radius, color, 1) };
+unsafe fn rounded_stroke(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF, width: i32) {
+    unsafe { rounded_stroke_width(hdc, rect, radius, color, width.max(1)) };
 }
 
 unsafe fn rounded_stroke_width(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF, width: i32) {
@@ -2539,7 +2993,11 @@ unsafe fn font(size: f64, weight: i32, scale: f64, face: PCWSTR) -> HFONT {
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
+            // DrawTextW paints into an off-screen compatible bitmap before
+            // BitBlt. Grayscale antialiasing stays crisp there at every DPI;
+            // ClearType on that intermediate surface produces colored or
+            // seemingly stripped stems.
+            ANTIALIASED_QUALITY,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             face,
         )
@@ -2685,6 +3143,125 @@ unsafe fn draw_chrome(
     hits: &mut Vec<HitRegion>,
 ) {
     unsafe {
+        if model.minimal {
+            let fonts = Fonts::new(scale);
+            let centered = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+            let pad = px(12.0, scale);
+            let brand_size = px(26.0, scale);
+            fill(
+                hdc,
+                0,
+                (height - px(1.0, scale).max(1)).max(0),
+                width,
+                height,
+                palette.line,
+            );
+            draw_atlas_logo(
+                hdc,
+                pad,
+                (height - brand_size) / 2,
+                brand_size,
+                model.theme,
+                palette.paper,
+            );
+            let window_control_width = px(40.0, scale);
+            let controls_left = width - window_control_width * 3;
+            let language_button = RECT {
+                left: controls_left - px(40.0, scale),
+                top: 0,
+                right: controls_left,
+                bottom: height,
+            };
+            if hovered == Some(HIT_LOGIN_LANGUAGE) {
+                fill(
+                    hdc,
+                    language_button.left,
+                    language_button.top,
+                    language_button.right,
+                    language_button.bottom,
+                    palette.hover,
+                );
+            }
+            text(
+                hdc,
+                "\u{E774}",
+                &language_button,
+                fonts.icons,
+                if hovered == Some(HIT_LOGIN_LANGUAGE) {
+                    palette.ink
+                } else {
+                    palette.muted
+                },
+                centered,
+            );
+            hits.push(HitRegion {
+                id: HIT_LOGIN_LANGUAGE,
+                rect: language_button,
+                action: ShellAction::OpenLanguages,
+            });
+            for (index, (id, glyph, action, danger)) in [
+                (
+                    HIT_MINIMIZE_WINDOW,
+                    "\u{E921}",
+                    ShellAction::MinimizeWindow,
+                    false,
+                ),
+                (
+                    HIT_MAXIMIZE_WINDOW,
+                    "\u{E922}",
+                    ShellAction::ToggleMaximizeWindow,
+                    false,
+                ),
+                (HIT_CLOSE_WINDOW, "\u{E8BB}", ShellAction::CloseWindow, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let button = RECT {
+                    left: controls_left + window_control_width * index as i32,
+                    top: 0,
+                    right: controls_left + window_control_width * (index as i32 + 1),
+                    bottom: height,
+                };
+                if hovered == Some(id) {
+                    fill(
+                        hdc,
+                        button.left,
+                        button.top,
+                        button.right,
+                        button.bottom,
+                        if danger {
+                            color(196, 43, 28)
+                        } else {
+                            palette.hover
+                        },
+                    );
+                }
+                text(
+                    hdc,
+                    glyph,
+                    &button,
+                    fonts.icons,
+                    if hovered == Some(id) {
+                        if danger {
+                            color(255, 255, 255)
+                        } else {
+                            palette.ink
+                        }
+                    } else {
+                        palette.muted
+                    },
+                    centered,
+                );
+                hits.push(HitRegion {
+                    id,
+                    rect: button,
+                    action,
+                });
+            }
+            fonts.delete();
+            return;
+        }
         let fonts = Fonts::new(scale);
         let pad = px(10.0, scale);
         let tiny_gap = px(2.0, scale);
@@ -2819,7 +3396,7 @@ unsafe fn draw_chrome(
             let tab_hovered = hovered == Some(tab_id) || hovered == Some(close_id);
             if active {
                 rounded_fill(hdc, &rect, tab_radius, palette.background);
-                rounded_stroke(hdc, &rect, tab_radius, palette.line);
+                rounded_stroke(hdc, &rect, tab_radius, palette.line, px(1.0, scale).max(1));
                 let accent_h = px(2.0, scale).max(1);
                 fill(
                     hdc,
@@ -3015,12 +3592,7 @@ unsafe fn draw_chrome(
             (HIT_OVERFLOW, "\u{E712}", ShellAction::OpenOverflow),
         ];
         for (id, glyph, action) in quick {
-            let button = RECT {
-                left: action_x,
-                top: button_top,
-                right: action_x + button_size,
-                bottom: button_top + button_size,
-            };
+            let button = action_button_rect(action_x, button_top, button_size);
             if hovered == Some(id) {
                 rounded_fill(hdc, &button, tab_radius, palette.hover);
             }
@@ -3082,10 +3654,22 @@ unsafe fn draw_chrome(
             } else {
                 stretch_bitmap(hdc, &avatar_rect, avatar, palette.hover);
             }
-            rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
+            rounded_stroke(
+                hdc,
+                &avatar_rect,
+                avatar_size / 2,
+                palette.line,
+                px(1.0, scale).max(1),
+            );
         } else {
             rounded_fill(hdc, &avatar_rect, avatar_size / 2, palette.hover);
-            rounded_stroke(hdc, &avatar_rect, avatar_size / 2, palette.line);
+            rounded_stroke(
+                hdc,
+                &avatar_rect,
+                avatar_size / 2,
+                palette.line,
+                px(1.0, scale).max(1),
+            );
             let initials = initials_for(&display_name);
             text(
                 hdc,
@@ -3246,19 +3830,25 @@ mod tests {
             theme: "dark".to_owned(),
             name: "Owner Démo".to_owned(),
             role: "owner".to_owned(),
+            username: "owner.demo".to_owned(),
+            lang: "fr".to_owned(),
             authenticated,
             prefs: ShellPreferences::default(),
         }
     }
 
     #[test]
-    fn native_model_hides_on_login_and_opens_dashboard_tab() {
-        let mut model = ShellModel::new(status("/login", false));
-        assert!(!model.visible);
+    fn native_model_shows_minimal_login_chrome_and_opens_dashboard_tab() {
+        let mut login_status = status("/login", false);
+        login_status.theme = "light".to_owned();
+        let mut model = ShellModel::new(login_status);
+        assert!(model.visible);
+        assert!(model.minimal);
         assert!(model.tabs.is_empty());
         assert_eq!(model.theme, ShellTheme::Dark);
         assert!(model.apply_status(status("/dashboard", true)));
         assert!(model.visible);
+        assert!(!model.minimal);
         assert_eq!(
             model.tabs,
             vec![ShellTab {
@@ -3305,7 +3895,8 @@ mod tests {
         ] {
             let mut model = ShellModel::new(status("/dashboard", true));
             assert!(model.apply_status(status(path, false)));
-            assert!(!model.visible, "{path}");
+            assert!(model.visible, "{path}");
+            assert!(model.minimal, "{path}");
             assert!(model.tabs.is_empty(), "{path}");
         }
     }
@@ -3322,31 +3913,66 @@ mod tests {
     }
 
     #[test]
-    fn profile_and_overflow_menus_share_one_settings_destination() {
-        for entries in [
-            profile_menu_entries(&status("/dashboard", true)),
-            overflow_menu_entries(),
-        ] {
-            let settings: Vec<_> = entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    MenuEntry::Action { id, label, .. } if *id == ID_SETTINGS => {
-                        Some((*id, label.as_str()))
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(settings.len(), 1);
-            assert_eq!(settings[0], (ID_SETTINGS, "Application de bureau"));
-            for entry in entries {
-                if let MenuEntry::Action { label, .. } = entry {
-                    let lower = label.to_lowercase();
-                    assert!(!lower.contains("mise à jour"), "{lower}");
-                    assert!(!lower.contains("démarrer atlas"), "{lower}");
-                    assert!(!lower.contains("mise à jour automatique"), "{lower}");
-                }
+    fn profile_menu_matches_web_account_options_and_overflow_owns_settings() {
+        let profile = profile_menu_entries(&status("/dashboard", true));
+        assert!(matches!(
+            profile.first(),
+            Some(MenuEntry::AccountHeader { title, role, .. })
+                if title == "Owner Démo" && role == "Propriétaire"
+        ));
+        let ids: Vec<_> = profile
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::AccountAction { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ID_ADD_ACCOUNT,
+                ID_LANGUAGE,
+                ID_COPY_USERNAME,
+                ID_COOKIE_PREFS,
+                ID_LOGOUT
+            ]
+        );
+        assert!(profile.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::AccountAction {
+                title,
+                subtitle,
+                chevron: true,
+                ..
+            } if title == "Langue" && subtitle == "Français"
+        )));
+        assert!(profile.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::AccountAction {
+                title,
+                danger: true,
+                ..
+            } if title == "Déconnexion"
+        )));
+        assert!(!profile.iter().any(|entry| matches!(
+            entry,
+            MenuEntry::Action {
+                id: ID_SETTINGS,
+                ..
             }
-        }
+        )));
+
+        let overflow = overflow_menu_entries();
+        let settings: Vec<_> = overflow
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Action { id, label, .. } if *id == ID_SETTINGS => {
+                    Some((*id, label.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settings, vec![(ID_SETTINGS, "Application de bureau")]);
         assert_eq!(
             menu_result(ID_SETTINGS),
             Some(ShellMenuResult::Navigate(SETTINGS_ROUTE.to_owned()))
@@ -3499,6 +4125,8 @@ mod tests {
         assert!(source.contains("DrawTextW"));
         assert!(source.contains("atlas-icon-light.png"));
         assert!(source.contains("atlas-icon-dark.png"));
+        assert!(source.contains("HIT_LOGIN_LANGUAGE"));
+        assert!(source.contains("fn open_logout_confirm_menu"));
     }
 
     #[test]
@@ -3545,5 +4173,69 @@ mod tests {
             shortcut_action(0xBC, true, false, false),
             Some(ShellAction::Navigate(SETTINGS_ROUTE.to_owned()))
         );
+    }
+
+    #[test]
+    fn focus_loss_messages_dismiss_native_menus() {
+        assert!(menu_should_dismiss(WM_ACTIVATEAPP, 0));
+        assert!(!menu_should_dismiss(WM_ACTIVATEAPP, 1));
+        assert!(!menu_should_dismiss(WM_KILLFOCUS, 0));
+        assert!(!menu_should_dismiss(WM_CAPTURECHANGED_MSG, 0));
+        assert!(!menu_should_dismiss(WM_PAINT, 0));
+    }
+
+    #[test]
+    fn dpi_scaling_keeps_hairlines_and_menu_metrics_crisp() {
+        assert_eq!(px(1.0, 1.0), 1);
+        assert_eq!(px(1.0, 1.25), 1);
+        assert_eq!(px(1.0, 1.5), 2);
+        assert_eq!(px(1.0, 2.0), 2);
+        let entries = vec![MenuEntry::Action {
+            id: ID_HOME,
+            label: "Accueil".to_owned(),
+            icon: None,
+        }];
+        let context = MenuContext::new(entries, ShellTheme::Dark.palette(), 1.5);
+        assert_eq!(context.scale, 1.5);
+        assert_eq!(context.width, px(MENU_WIDTH_LOGICAL, 1.5));
+        assert!(context.height > px(34.0, 1.5));
+    }
+
+    #[test]
+    fn toolbar_actions_share_one_row_and_never_overlap() {
+        for scale in [1.0_f64, 1.25, 1.5, 2.0] {
+            let height = px(TOOLBAR_HEIGHT_LOGICAL, scale);
+            let button_size = px(28.0, scale);
+            let gap = px(2.0, scale);
+            let button_top = ((height - button_size) / 2).max(0);
+            let mut cursor = px(800.0, scale);
+            let mut previous_right = i32::MIN;
+            for _ in 0..8 {
+                let rect = action_button_rect(cursor, button_top, button_size);
+                assert_eq!(rect.top, button_top, "scale {scale}");
+                assert_eq!(rect.bottom, button_top + button_size, "scale {scale}");
+                assert!(rect.left >= previous_right, "scale {scale}");
+                previous_right = rect.right;
+                cursor = rect.right + gap;
+            }
+            let profile = action_button_rect(cursor, button_top, button_size);
+            assert_eq!(profile.top, button_top, "profile pill aligned at {scale}");
+            assert_eq!(profile.bottom, button_top + button_size);
+        }
+    }
+
+    #[test]
+    fn native_menu_palettes_change_with_the_active_shell_theme() {
+        let light = ShellTheme::Light.palette();
+        let dark = ShellTheme::Dark.palette();
+        assert_eq!(light.background, color(244, 245, 247));
+        assert_eq!(dark.background, color(17, 17, 19));
+        assert_ne!(light.paper, dark.paper);
+        assert_ne!(light.ink, dark.ink);
+        assert_ne!(
+            notification_tone_colors(NotificationTone::Danger, light).0,
+            notification_tone_colors(NotificationTone::Danger, dark).0
+        );
+        assert_ne!(danger_color(light), danger_color(dark));
     }
 }

@@ -23,7 +23,7 @@ use crate::desktop_settings::{DesktopSettings, DesktopSettingsCommand};
 #[cfg(target_os = "windows")]
 use crate::native_shell::{
     NativeShell, NotificationTone, ShellAction, ShellEvent, ShellMenuResult, ShellModel,
-    ShellNotification, ShellNotifications, ShellStatus, TOOLBAR_HEIGHT_LOGICAL,
+    ShellNotification, ShellNotifications, ShellStatus, ShellTheme, TOOLBAR_HEIGHT_LOGICAL,
 };
 #[cfg(target_os = "windows")]
 use atlas_api::models::{Alert, NavBadges};
@@ -40,12 +40,24 @@ use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
 #[cfg(target_os = "windows")]
+use windows::Win32::Foundation::HANDLE;
+#[cfg(target_os = "windows")]
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+#[cfg(target_os = "windows")]
 use wry::Rect;
 #[cfg(target_os = "windows")]
 use wry::WebViewBuilderExtWindows;
 #[cfg(target_os = "windows")]
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Method, Response as HttpResponse, StatusCode, header::CONTENT_TYPE};
+#[cfg(target_os = "windows")]
+use wry::{MemoryUsageLevel, Theme, WebViewExtWindows};
 use wry::{WebContext, WebViewBuilder};
 
 /// Preload API injected into the local document. Passwords are passed through
@@ -873,6 +885,33 @@ fn sync_webview_layout(webview: &wry::WebView, shell: &NativeShell, window: &tao
 }
 
 #[cfg(target_os = "windows")]
+fn sync_webview_theme(webview: &wry::WebView, shell: &NativeShell) {
+    let theme = match shell.theme() {
+        ShellTheme::Dark => Theme::Dark,
+        ShellTheme::Light => Theme::Light,
+    };
+    let _ = webview.set_theme(theme);
+    let (red, green, blue) = shell.background_rgb();
+    let _ = webview.set_background_color((red, green, blue, 255));
+}
+
+#[cfg(target_os = "windows")]
+fn sync_webview_activity(webview: &wry::WebView, window: &tao::window::Window) {
+    let active = window.is_visible() && !window.is_minimized();
+    let _ = webview.set_visible(active);
+    let _ = webview.set_memory_usage_level(if active && window.is_focused() {
+        MemoryUsageLevel::Normal
+    } else {
+        MemoryUsageLevel::Low
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn dismiss_web_popovers(webview: &wry::WebView) {
+    let _ = webview.evaluate_script("window.__atlasDismissWebPopovers?.();");
+}
+
+#[cfg(target_os = "windows")]
 fn navigate_webview(webview: &wry::WebView, path: &str) {
     let path = serde_json::to_string(path).unwrap_or_else(|_| "\"/dashboard\"".to_owned());
     let js = format!(
@@ -918,6 +957,27 @@ fn should_route_to_dashboard(status: &ShellStatus) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn copy_text_to_clipboard(text: &str) {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        if let Ok(global) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let pointer = GlobalLock(global).cast::<u16>();
+            if !pointer.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer, wide.len());
+                let _ = GlobalUnlock(global);
+                let _ = SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(global.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &NativeShell) {
     match result {
         ShellMenuResult::NewTab => {
@@ -928,6 +988,17 @@ fn handle_native_menu(result: ShellMenuResult, webview: &wry::WebView, shell: &N
         ShellMenuResult::Navigate(path) => navigate_webview(webview, &path),
         ShellMenuResult::Reload => reload_webview(webview),
         ShellMenuResult::Logout => logout_webview(webview),
+        ShellMenuResult::CopyText(text) => copy_text_to_clipboard(&text),
+        ShellMenuResult::OpenCookiePreferences => {
+            let _ = webview
+                .evaluate_script("window.dispatchEvent(new CustomEvent('atlas-consent-open'));");
+        }
+        ShellMenuResult::SetLanguage(language) => {
+            if matches!(language.as_str(), "fr" | "en" | "ar") {
+                let _ =
+                    webview.evaluate_script(&format!("window.atlasSetLanguage?.({language:?});"));
+            }
+        }
         ShellMenuResult::CreateGroup { tab } => {
             shell.create_group_for_tab(tab);
         }
@@ -996,6 +1067,7 @@ fn handle_native_action(
         ShellAction::Reload => reload_webview(webview),
         ShellAction::MinimizeWindow => {
             window.set_minimized(true);
+            sync_webview_activity(webview, window);
         }
         ShellAction::ToggleMaximizeWindow => {
             window.set_maximized(!window.is_maximized());
@@ -1016,6 +1088,11 @@ fn handle_native_action(
         ShellAction::Search => {
             let _ =
                 webview.evaluate_script("window.dispatchEvent(new Event('atlas-search-open'));");
+        }
+        ShellAction::OpenLanguages => {
+            if let Some(result) = shell.open_language_menu(ShellAction::OpenLanguages) {
+                handle_native_menu(result, webview, shell);
+            }
         }
         ShellAction::Notifications | ShellAction::OpenNotifications => {
             if let Some(result) = shell.open_notifications_menu() {
@@ -1167,6 +1244,8 @@ pub fn run_with_bridge(
             theme: "light".to_owned(),
             name: _initial_name.clone(),
             role: _initial_role.clone(),
+            username: String::new(),
+            lang: "fr".to_owned(),
             authenticated: _initial_authenticated,
             prefs: Default::default(),
         });
@@ -1540,6 +1619,10 @@ pub fn run_with_bridge(
     let webview = builder
         .build_as_child(&window)
         .map_err(|error| format!("webview unavailable: {error}"))?;
+    #[cfg(target_os = "windows")]
+    sync_webview_theme(&webview, &native_shell);
+    #[cfg(target_os = "windows")]
+    sync_webview_activity(&webview, &window);
     #[cfg(not(target_os = "windows"))]
     let _webview_keepalive = &webview;
 
@@ -1570,11 +1653,13 @@ pub fn run_with_bridge(
                         window.set_visible(true);
                         window.set_minimized(false);
                         window.set_focus();
+                        sync_webview_activity(&webview, &window);
                     }
                     TrayCommand::QuickStats => {
                         window.set_visible(true);
                         window.set_minimized(false);
                         window.set_focus();
+                        sync_webview_activity(&webview, &window);
                         navigate_webview(&webview, "/dashboard");
                     }
                     TrayCommand::Quit => {
@@ -1612,6 +1697,7 @@ pub fn run_with_bridge(
                         );
                     }
                     sync_webview_layout(&webview, &native_shell, &window);
+                    sync_webview_theme(&webview, &native_shell);
                     if should_route_to_dashboard(&status) {
                         navigate_webview(&webview, "/dashboard");
                     }
@@ -1620,6 +1706,7 @@ pub fn run_with_bridge(
                     if matches!(action, ShellAction::CloseWindow) {
                         if desktop_settings.close_to_tray() && tray.is_some() {
                             window.set_visible(false);
+                            sync_webview_activity(&webview, &window);
                         } else {
                             *control_flow = ControlFlow::Exit;
                         }
@@ -1653,6 +1740,32 @@ pub fn run_with_bridge(
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
                 ..
+            } =>
+            {
+                #[cfg(target_os = "windows")]
+                if window.is_minimized() {
+                    dismiss_web_popovers(&webview);
+                    sync_webview_activity(&webview, &window);
+                } else {
+                    sync_webview_layout(&webview, &native_shell, &window);
+                    sync_webview_activity(&webview, &window);
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => {
+                #[cfg(target_os = "windows")]
+                {
+                    if !focused {
+                        dismiss_web_popovers(&webview);
+                    }
+                    sync_webview_activity(&webview, &window);
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::ScaleFactorChanged { .. },
+                ..
             } => {
                 #[cfg(target_os = "windows")]
                 sync_webview_layout(&webview, &native_shell, &window);
@@ -1664,6 +1777,7 @@ pub fn run_with_bridge(
                 #[cfg(target_os = "windows")]
                 if desktop_settings.close_to_tray() && tray.is_some() {
                     window.set_visible(false);
+                    sync_webview_activity(&webview, &window);
                 } else {
                     *control_flow = ControlFlow::Exit;
                 }
@@ -1718,9 +1832,20 @@ mod tests {
         assert!(native.contains("HIT_SEARCH"));
         assert!(native.contains("HIT_NOTIFICATIONS"));
         assert!(native.contains("fn keyboard_shortcut"));
+        assert!(native.contains("fn menu_should_dismiss"));
+        assert!(native.contains("ANTIALIASED_QUALITY"));
+        assert!(native.contains("fn open_language_menu"));
         assert!(SHELL_STATE_SCRIPT.contains("/__atlas/shell-shortcut"));
+        assert!(SHELL_STATE_SCRIPT.contains("__atlasDismissWebPopovers"));
+        assert!(SHELL_STATE_SCRIPT.contains("atlas-search-close"));
+        assert!(SHELL_STATE_SCRIPT.contains("visibilitychange"));
+        assert!(SHELL_STATE_SCRIPT.contains("atlas-language"));
+        assert!(SHELL_STATE_SCRIPT.contains("username:"));
+        assert!(SHELL_STATE_SCRIPT.contains("window.addEventListener(\"blur\""));
+        assert!(SHELL_STATE_SCRIPT.contains("setInterval(report, 1000)"));
         assert!(AVATAR_SCRIPT.contains("/__atlas/shell-avatar"));
         assert!(AVATAR_SCRIPT.contains("svg.ac-topbar-avatar"));
+        assert!(AVATAR_SCRIPT.contains("setInterval(sync, 1500)"));
     }
 
     #[test]
@@ -1737,6 +1862,8 @@ mod tests {
             theme: "dark".to_owned(),
             name: "Owner".to_owned(),
             role: "owner".to_owned(),
+            username: "owner".to_owned(),
+            lang: "fr".to_owned(),
             authenticated,
             prefs: Default::default(),
         };
