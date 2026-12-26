@@ -27,6 +27,9 @@ pub enum DesktopSettingsCommand {
     SetAutoSilent { enabled: bool },
     SetAutostart { enabled: bool },
     SetCloseToTray { enabled: bool },
+    SetOfflineMode { enabled: bool },
+    SetCacheLimitMb { limit_mb: u32 },
+    SetStorageLimitMb { limit_mb: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +69,11 @@ pub struct DesktopSettingsView {
     pub auto_download: bool,
     pub auto_silent: bool,
     pub close_to_tray: bool,
+    pub offline_mode: bool,
+    pub local_db_enabled: bool,
+    pub cache_limit_mb: u32,
+    pub storage_limit_mb: u32,
+    pub local_diagnostics: bool,
     pub phase: &'static str,
     pub available_version: Option<String>,
     pub downloaded_version: Option<String>,
@@ -152,6 +160,17 @@ impl DesktopSettings {
             DesktopSettingsCommand::SetCloseToTray { enabled } => {
                 self.set_update_preference(|settings| settings.close_to_tray = enabled);
             }
+            DesktopSettingsCommand::SetOfflineMode { enabled } => {
+                self.set_update_preference(|settings| settings.offline_mode = enabled);
+            }
+            DesktopSettingsCommand::SetCacheLimitMb { limit_mb } => {
+                let limit_mb = limit_mb.clamp(16, 2048);
+                self.set_update_preference(|settings| settings.cache_limit_mb = limit_mb);
+            }
+            DesktopSettingsCommand::SetStorageLimitMb { limit_mb } => {
+                let limit_mb = limit_mb.clamp(32, 4096);
+                self.set_update_preference(|settings| settings.storage_limit_mb = limit_mb);
+            }
         }
         self.view()
     }
@@ -183,6 +202,11 @@ impl DesktopSettings {
             auto_download: settings.update_auto_download,
             auto_silent: settings.update_auto_silent,
             close_to_tray: settings.close_to_tray,
+            offline_mode: settings.offline_mode,
+            local_db_enabled: !settings.offline_mode,
+            cache_limit_mb: settings.cache_limit_mb,
+            storage_limit_mb: settings.storage_limit_mb,
+            local_diagnostics: true,
             phase: phase.as_str(),
             available_version: available,
             downloaded_version: downloaded,
@@ -551,6 +575,21 @@ mod tests {
             controller.execute(DesktopSettingsCommand::SetAutoDownload { enabled: false });
         assert!(!disabled.auto_download);
         assert!(!Settings::load(&path).update_auto_download);
+
+        let offline = controller.execute(DesktopSettingsCommand::SetOfflineMode { enabled: true });
+        assert!(offline.offline_mode);
+        assert!(!offline.local_db_enabled);
+        assert!(offline.local_diagnostics);
+        let cache = controller.execute(DesktopSettingsCommand::SetCacheLimitMb { limit_mb: 512 });
+        assert_eq!(cache.cache_limit_mb, 512);
+        let storage =
+            controller.execute(DesktopSettingsCommand::SetStorageLimitMb { limit_mb: 1024 });
+        assert_eq!(storage.storage_limit_mb, 1024);
+        let clamped = controller.execute(DesktopSettingsCommand::SetCacheLimitMb { limit_mb: 1 });
+        assert_eq!(clamped.cache_limit_mb, 16);
+        let persisted = Settings::load(&path);
+        assert!(persisted.offline_mode);
+        assert_eq!(persisted.storage_limit_mb, 1024);
         let _ = std::fs::remove_dir_all(root);
     }
 }
