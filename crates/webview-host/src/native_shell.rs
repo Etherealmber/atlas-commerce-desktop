@@ -21,9 +21,9 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
     FF_DONTCARE, FONT_QUALITY, FillRect, GetObjectW, GetStockObject, GetTextExtentPoint32W, HBRUSH,
-    HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject,
-    SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -787,6 +787,7 @@ struct UiLayout {
     hovered: Option<u32>,
     focused: Option<u32>,
     has_focus: bool,
+    keyboard_focus: bool,
     drag: Option<TabDrag>,
     sidebar_hits: Vec<HitRegion>,
     sidebar_hovered: Option<u32>,
@@ -854,6 +855,7 @@ impl NativeShell {
                 hovered: None,
                 focused: None,
                 has_focus: false,
+                keyboard_focus: false,
                 drag: None,
                 sidebar_hits: Vec::new(),
                 sidebar_hovered: None,
@@ -2682,12 +2684,42 @@ fn menu_should_dismiss(msg: u32, wparam: usize) -> bool {
     msg == WM_ACTIVATEAPP && wparam == 0
 }
 
+#[cfg(test)]
 fn danger_color(palette: Palette) -> COLORREF {
     if palette.paper == color(24, 24, 27) {
         color(248, 113, 113)
     } else {
         color(185, 28, 28)
     }
+}
+
+fn semantic_tint(kind: u8, palette: Palette) -> (COLORREF, COLORREF) {
+    let dark = palette.paper == color(24, 24, 27);
+    match (kind, dark) {
+        (0, false) => (color(219, 234, 254), color(37, 99, 235)),
+        (0, true) => (color(30, 58, 138), color(147, 197, 253)),
+        (1, false) => (color(209, 250, 229), color(5, 150, 105)),
+        (1, true) => (color(6, 78, 59), color(110, 231, 183)),
+        (2, false) => (color(237, 233, 254), color(124, 58, 237)),
+        (2, true) => (color(46, 16, 101), color(196, 181, 253)),
+        (3, false) => (color(254, 243, 199), color(180, 83, 9)),
+        (3, true) => (color(69, 26, 3), color(252, 211, 77)),
+        (_, false) => (color(254, 226, 226), color(185, 28, 28)),
+        (_, true) => (color(63, 30, 30), color(248, 113, 113)),
+    }
+}
+
+fn account_action_tint(glyph: &str, danger: bool, palette: Palette) -> (COLORREF, COLORREF) {
+    if danger {
+        return semantic_tint(4, palette);
+    }
+    let kind = match glyph {
+        "\u{E710}" => 1,
+        "\u{E774}" | "\u{E72E}" => 2,
+        "\u{E8C8}" => 3,
+        _ => 0,
+    };
+    semantic_tint(kind, palette)
 }
 
 unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
@@ -2736,6 +2768,7 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                         right: rect.left + px(12.0, scale) + avatar,
                         bottom: rect.top + (rect.bottom - rect.top - avatar) / 2 + avatar,
                     };
+                    let (avatar_backdrop, avatar_accent) = semantic_tint(0, palette);
                     if let Some(avatar_image) = header_avatar {
                         let saved = SaveDC(memory);
                         if saved != 0 {
@@ -2748,11 +2781,11 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                                 avatar,
                             );
                             let _ = SelectClipRgn(memory, Some(region));
-                            stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
+                            stretch_bitmap(memory, &avatar_rect, avatar_image, avatar_backdrop);
                             let _ = RestoreDC(memory, saved);
                             let _ = DeleteObject(HGDIOBJ(region.0));
                         } else {
-                            stretch_bitmap(memory, &avatar_rect, avatar_image, palette.hover);
+                            stretch_bitmap(memory, &avatar_rect, avatar_image, avatar_backdrop);
                         }
                         rounded_stroke(
                             memory,
@@ -2762,7 +2795,7 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                             px(1.0, scale).max(1),
                         );
                     } else {
-                        rounded_fill(memory, &avatar_rect, avatar / 2, palette.hover);
+                        rounded_fill(memory, &avatar_rect, avatar / 2, avatar_backdrop);
                         rounded_stroke(
                             memory,
                             &avatar_rect,
@@ -2775,7 +2808,7 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                             &initials_for(title),
                             &avatar_rect,
                             fonts.semibold,
-                            palette.ink,
+                            avatar_accent,
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                         );
                     }
@@ -2815,13 +2848,13 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                         right: content_left + role_width,
                         bottom: rect.top + px(71.0, scale),
                     };
-                    rounded_fill(memory, &role_rect, px(10.0, scale), palette.hover);
+                    rounded_fill(memory, &role_rect, px(10.0, scale), avatar_backdrop);
                     text(
                         memory,
                         role,
                         &role_rect,
                         fonts.caption,
-                        palette.ink,
+                        avatar_accent,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
                 }
@@ -3057,14 +3090,8 @@ unsafe fn paint_menu(hwnd: HWND, context: &MenuContext) {
                         right: rect.left + px(12.0, scale) + icon_size,
                         bottom: rect.top + (rect.bottom - rect.top - icon_size) / 2 + icon_size,
                     };
-                    rounded_fill(memory, &icon_rect, icon_size / 2, palette.hover);
-                    let foreground = if *danger {
-                        danger_color(palette)
-                    } else if active {
-                        palette.ink
-                    } else {
-                        palette.muted
-                    };
+                    let (icon_backdrop, foreground) = account_action_tint(glyph, *danger, palette);
+                    rounded_fill(memory, &icon_rect, icon_size / 2, icon_backdrop);
                     text(
                         memory,
                         glyph,
@@ -3283,6 +3310,7 @@ unsafe extern "system" fn window_proc(
             WM_GETDLGCODE => LRESULT((DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTTAB) as isize),
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse_position(lparam);
+                lock(&context.ui).keyboard_focus = false;
                 hide_tooltip(context);
                 let hit = hit_test(context, x, y);
                 if let Some(hit) = &hit {
@@ -3375,6 +3403,7 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_KEYDOWN => {
+                lock(&context.ui).keyboard_focus = true;
                 if let Some(action) = keyboard_shortcut(wparam) {
                     let _ = context.events.send(ShellEvent::Action(action));
                     let _ = context.wake.send_event(());
@@ -3641,9 +3670,16 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
         let old_bitmap = SelectObject(memory, HGDIOBJ(bitmap.0));
         let (model, ui) = (lock(&context.model).clone(), {
             let ui = lock(&context.ui);
-            (ui.scale, ui.hovered, ui.focused, ui.has_focus, ui.drag)
+            (
+                ui.scale,
+                ui.hovered,
+                ui.focused,
+                ui.has_focus,
+                ui.keyboard_focus,
+                ui.drag,
+            )
         });
-        let (scale, hovered, focused, has_focus, drag) = ui;
+        let (scale, hovered, focused, has_focus, keyboard_focus, drag) = ui;
         let palette = model.theme.palette();
         fill(memory, 0, 0, width, height, palette.paper);
         fill(
@@ -3656,7 +3692,17 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
         );
         let mut hits = Vec::new();
         draw_chrome(
-            memory, &model, palette, width, height, scale, hovered, focused, has_focus, drag,
+            memory,
+            &model,
+            palette,
+            width,
+            height,
+            scale,
+            hovered,
+            focused,
+            has_focus,
+            keyboard_focus,
+            drag,
             &mut hits,
         );
         {
@@ -3698,6 +3744,10 @@ unsafe fn rounded_fill(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF) {
     unsafe {
         let brush = CreateSolidBrush(color);
         let old = SelectObject(hdc, HGDIOBJ(brush.0));
+        // RoundRect always strokes with the selected pen; without NULL_PEN a
+        // rounded fill inherited the default black 1px pen and produced the
+        // dark outline boxes around tint pills, avatars and buttons.
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
         let _ = RoundRect(
             hdc,
             rect.left,
@@ -3707,6 +3757,7 @@ unsafe fn rounded_fill(hdc: HDC, rect: &RECT, radius: i32, color: COLORREF) {
             radius * 2,
             radius * 2,
         );
+        let _ = SelectObject(hdc, old_pen);
         let _ = SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(brush.0));
     }
@@ -3987,6 +4038,7 @@ unsafe fn draw_chrome(
     hovered: Option<u32>,
     focused: Option<u32>,
     has_focus: bool,
+    keyboard_focus: bool,
     drag: Option<TabDrag>,
     hits: &mut Vec<HitRegion>,
 ) {
@@ -4050,17 +4102,22 @@ unsafe fn draw_chrome(
             for (index, (id, glyph, action, danger)) in [
                 (
                     HIT_MINIMIZE_WINDOW,
-                    "\u{E921}",
+                    AtlasIcon::Minimize,
                     ShellAction::MinimizeWindow,
                     false,
                 ),
                 (
                     HIT_MAXIMIZE_WINDOW,
-                    "\u{E922}",
+                    AtlasIcon::Maximize,
                     ShellAction::ToggleMaximizeWindow,
                     false,
                 ),
-                (HIT_CLOSE_WINDOW, "\u{E8BB}", ShellAction::CloseWindow, true),
+                (
+                    HIT_CLOSE_WINDOW,
+                    AtlasIcon::Close,
+                    ShellAction::CloseWindow,
+                    true,
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -4085,21 +4142,21 @@ unsafe fn draw_chrome(
                         },
                     );
                 }
-                text(
+                let icon_color = if hovered == Some(id) {
+                    if danger {
+                        color(255, 255, 255)
+                    } else {
+                        palette.ink
+                    }
+                } else {
+                    palette.muted
+                };
+                atlas_icons::draw_icon(
                     hdc,
                     glyph,
                     &button,
-                    fonts.icons,
-                    if hovered == Some(id) {
-                        if danger {
-                            color(255, 255, 255)
-                        } else {
-                            palette.ink
-                        }
-                    } else {
-                        palette.muted
-                    },
-                    centered,
+                    colorref_to_rgb(icon_color),
+                    px(16.0, scale),
                 );
                 hits.push(HitRegion {
                     id,
@@ -4562,17 +4619,22 @@ unsafe fn draw_chrome(
         for (index, (id, glyph, action, danger)) in [
             (
                 HIT_MINIMIZE_WINDOW,
-                "\u{E921}",
+                AtlasIcon::Minimize,
                 ShellAction::MinimizeWindow,
                 false,
             ),
             (
                 HIT_MAXIMIZE_WINDOW,
-                "\u{E922}",
+                AtlasIcon::Maximize,
                 ShellAction::ToggleMaximizeWindow,
                 false,
             ),
-            (HIT_CLOSE_WINDOW, "\u{E8BB}", ShellAction::CloseWindow, true),
+            (
+                HIT_CLOSE_WINDOW,
+                AtlasIcon::Close,
+                ShellAction::CloseWindow,
+                true,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -4597,21 +4659,21 @@ unsafe fn draw_chrome(
                     },
                 );
             }
-            text(
+            let icon_color = if hovered == Some(id) {
+                if danger {
+                    color(255, 255, 255)
+                } else {
+                    palette.ink
+                }
+            } else {
+                palette.muted
+            };
+            atlas_icons::draw_icon(
                 hdc,
                 glyph,
                 &button,
-                fonts.icons,
-                if hovered == Some(id) {
-                    if danger {
-                        color(255, 255, 255)
-                    } else {
-                        palette.ink
-                    }
-                } else {
-                    palette.muted
-                },
-                centered,
+                colorref_to_rgb(icon_color),
+                px(16.0, scale),
             );
             hits.push(HitRegion {
                 id,
@@ -4619,7 +4681,10 @@ unsafe fn draw_chrome(
                 action,
             });
         }
-        if has_focus && let Some(hit) = hits.iter().rev().find(|hit| Some(hit.id) == focused) {
+        if has_focus
+            && keyboard_focus
+            && let Some(hit) = hits.iter().rev().find(|hit| Some(hit.id) == focused)
+        {
             let inset = px(2.0, scale);
             let ring = RECT {
                 left: hit.rect.left + inset,
@@ -4627,13 +4692,7 @@ unsafe fn draw_chrome(
                 right: hit.rect.right - inset,
                 bottom: hit.rect.bottom - inset,
             };
-            rounded_stroke_width(
-                hdc,
-                &ring,
-                tab_radius,
-                palette.accent,
-                px(1.5, scale).max(1),
-            );
+            rounded_stroke_width(hdc, &ring, tab_radius, palette.brand, px(1.0, scale).max(1));
         }
         if let Some(drag) = drag
             && drag.moved
@@ -4895,6 +4954,23 @@ mod tests {
             }
         )));
         assert!(menu_result(ID_ACTIVE_DETACH_TAB).is_none());
+    }
+
+    #[test]
+    fn account_menu_uses_semantic_tinted_icons_not_flat_monochrome() {
+        for theme in [ShellTheme::Light, ShellTheme::Dark] {
+            let palette = theme.palette();
+            let (blue_bg, blue_fg) = semantic_tint(0, palette);
+            let (red_bg, red_fg) = account_action_tint("\u{E7E8}", true, palette);
+            let (green_bg, _) = account_action_tint("\u{E710}", false, palette);
+            let (violet_bg, _) = account_action_tint("\u{E774}", false, palette);
+            assert_ne!(blue_bg, palette.hover);
+            assert_ne!(red_bg, palette.hover);
+            assert_ne!(red_fg, palette.muted);
+            assert_ne!(green_bg, blue_bg);
+            assert_ne!(violet_bg, green_bg);
+            assert_ne!(blue_fg, palette.muted);
+        }
     }
 
     #[test]

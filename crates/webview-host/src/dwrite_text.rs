@@ -135,9 +135,11 @@ pub unsafe fn draw_text(
         let Some(format) = engine.formats.get(&key) else {
             return false;
         };
-        let blue = color.0 & 0xff;
+        // COLORREF is 0x00BBGGRR: red is the low byte. D2D consumes RGB,
+        // not BGRA byte order.
+        let red = color.0 & 0xff;
         let green = (color.0 >> 8) & 0xff;
-        let red = (color.0 >> 16) & 0xff;
+        let blue = (color.0 >> 16) & 0xff;
         let text_color = D2D1_COLOR_F {
             r: red as f32 / 255.0,
             g: green as f32 / 255.0,
