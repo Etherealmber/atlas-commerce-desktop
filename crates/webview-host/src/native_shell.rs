@@ -791,6 +791,7 @@ struct UiLayout {
     drag: Option<TabDrag>,
     sidebar_hits: Vec<HitRegion>,
     sidebar_hovered: Option<u32>,
+    maximized: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -859,6 +860,7 @@ impl NativeShell {
                 drag: None,
                 sidebar_hits: Vec::new(),
                 sidebar_hovered: None,
+                maximized: false,
             }),
             tooltip: Mutex::new(TooltipState {
                 scale: scale.max(0.5),
@@ -3286,6 +3288,7 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_SIZE => {
+                lock(&context.ui).maximized = wparam.0 as u32 == 2;
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
@@ -3676,10 +3679,11 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
                 ui.focused,
                 ui.has_focus,
                 ui.keyboard_focus,
+                ui.maximized,
                 ui.drag,
             )
         });
-        let (scale, hovered, focused, has_focus, keyboard_focus, drag) = ui;
+        let (scale, hovered, focused, has_focus, keyboard_focus, maximized, drag) = ui;
         let palette = model.theme.palette();
         fill(memory, 0, 0, width, height, palette.paper);
         fill(
@@ -3702,6 +3706,7 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
             focused,
             has_focus,
             keyboard_focus,
+            maximized,
             drag,
             &mut hits,
         );
@@ -3721,6 +3726,31 @@ unsafe fn paint(hwnd: HWND, context: &ToolbarContext) {
 
 fn px(value: f64, scale: f64) -> i32 {
     (value * scale).round().max(1.0) as i32
+}
+
+/// Window chrome controls grow on maximized/wide windows and stay compact on
+/// snapped/narrow ones. Everything is physical-pixel DPI-scaled and clamped so
+/// the three controls stay on one row without clipping the profile strip.
+fn window_control_metrics(width: i32, scale: f64, maximized: bool) -> (i32, i32) {
+    let base = px(40.0, scale);
+    let delta = if maximized {
+        px(8.0, scale)
+    } else if width >= px(1400.0, scale) {
+        px(4.0, scale)
+    } else if width < px(980.0, scale) {
+        -px(6.0, scale)
+    } else {
+        0
+    };
+    let width = (base + delta).clamp(px(32.0, scale), px(52.0, scale));
+    let icon = if maximized {
+        px(21.0, scale)
+    } else if width < px(38.0, scale) {
+        px(15.0, scale)
+    } else {
+        px(18.0, scale)
+    };
+    (width, icon.clamp(px(14.0, scale), px(24.0, scale)))
 }
 
 unsafe fn fill(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, color: COLORREF) {
@@ -4039,6 +4069,7 @@ unsafe fn draw_chrome(
     focused: Option<u32>,
     has_focus: bool,
     keyboard_focus: bool,
+    maximized: bool,
     drag: Option<TabDrag>,
     hits: &mut Vec<HitRegion>,
 ) {
@@ -4064,7 +4095,8 @@ unsafe fn draw_chrome(
                 model.theme,
                 palette.paper,
             );
-            let window_control_width = px(40.0, scale);
+            let (window_control_width, window_icon_size) =
+                window_control_metrics(width, scale, maximized);
             let controls_left = width - window_control_width * 3;
             let language_button = RECT {
                 left: controls_left - px(40.0, scale),
@@ -4156,7 +4188,7 @@ unsafe fn draw_chrome(
                     glyph,
                     &button,
                     colorref_to_rgb(icon_color),
-                    px(16.0, scale),
+                    window_icon_size,
                 );
                 hits.push(HitRegion {
                     id,
@@ -4192,7 +4224,8 @@ unsafe fn draw_chrome(
         let action_gap = tiny_gap;
         let action_count = QUICK_ACTION_COUNT as i32;
         let actions_width = action_count * (button_size + action_gap) + profile_width;
-        let window_control_width = px(40.0, scale);
+        let (window_control_width, window_icon_size) =
+            window_control_metrics(width, scale, maximized);
         let window_controls_width = window_control_width * 3;
         let content_right = (width - window_controls_width).max(pad);
         let group_left = (content_right - pad - actions_width).max(pad);
@@ -4673,7 +4706,7 @@ unsafe fn draw_chrome(
                 glyph,
                 &button,
                 colorref_to_rgb(icon_color),
-                px(16.0, scale),
+                window_icon_size,
             );
             hits.push(HitRegion {
                 id,
@@ -5003,6 +5036,24 @@ mod tests {
                 profile_right + px(8.0, scale).max(pad) <= controls_left,
                 "profile must keep a clean gap before window controls at scale {scale}"
             );
+        }
+    }
+
+    #[test]
+    fn window_controls_grow_on_maximized_windows_and_shrink_when_snapped() {
+        for scale in [1.0_f64, 1.25, 1.5, 2.0] {
+            let small = window_control_metrics(px(900.0, scale), scale, false);
+            let normal = window_control_metrics(px(1280.0, scale), scale, false);
+            let large = window_control_metrics(px(1600.0, scale), scale, false);
+            let maximized = window_control_metrics(px(1600.0, scale), scale, true);
+            assert!(small.0 < normal.0, "narrow should compact at {scale}");
+            assert!(normal.0 < large.0, "wide should grow at {scale}");
+            assert!(
+                large.0 < maximized.0,
+                "maximized should be largest at {scale}"
+            );
+            assert!(small.1 <= normal.1 && normal.1 <= maximized.1);
+            assert!(maximized.0 <= px(52.0, scale));
         }
     }
 
