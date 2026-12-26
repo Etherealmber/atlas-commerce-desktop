@@ -68,7 +68,15 @@ use wry::{WebContext, WebViewBuilder};
 /// Preload API injected into the local document. Passwords are passed through
 /// the local custom-scheme request only; responses never carry a token.
 #[cfg(target_os = "windows")]
-const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-translate --disable-extensions --disable-domain-reliability --disable-client-side-phishing-detection --disable-gpu-shader-disk-cache --disable-breakpad --disk-cache-size=67108864 --media-cache-size=33554432 --metrics-recording-only --no-first-run --renderer-process-limit=1 --js-flags=--max-old-space-size=256";
+const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-translate --disable-extensions --disable-domain-reliability --disable-client-side-phishing-detection --disable-gpu-shader-disk-cache --disable-breakpad --media-cache-size=33554432 --metrics-recording-only --no-first-run --renderer-process-limit=1 --js-flags=--max-old-space-size=256";
+
+#[cfg(target_os = "windows")]
+fn browser_args(cache_limit_mb: u32) -> String {
+    format!(
+        "{GPU_BROWSER_ARGS} --disk-cache-size={}",
+        u64::from(cache_limit_mb.clamp(16, 2048)) * 1024 * 1024
+    )
+}
 
 #[cfg(target_os = "windows")]
 fn enforce_per_monitor_v2_dpi_awareness() {
@@ -193,6 +201,9 @@ pub const BRIDGE_INIT_SCRIPT: &str = r#"
     setAutoSilent: (enabled) => settingsCommand("set_auto_silent", { enabled: !!enabled }),
     setAutostart: (enabled) => settingsCommand("set_autostart", { enabled: !!enabled }),
     setCloseToTray: (enabled) => settingsCommand("set_close_to_tray", { enabled: !!enabled }),
+    setOfflineMode: (enabled) => settingsCommand("set_offline_mode", { enabled: !!enabled }),
+    setCacheLimitMb: (limitMb) => settingsCommand("set_cache_limit_mb", { limit_mb: Number(limitMb) }),
+    setStorageLimitMb: (limitMb) => settingsCommand("set_storage_limit_mb", { limit_mb: Number(limitMb) }),
   });
 })();
 "#;
@@ -1415,8 +1426,10 @@ pub fn run_with_bridge(
     let builder =
         WebViewBuilder::new_with_web_context(&mut context).with_initialization_script(script);
     #[cfg(target_os = "windows")]
+    let webview_browser_args = browser_args(desktop_settings.view().cache_limit_mb);
+    #[cfg(target_os = "windows")]
     let builder = builder
-        .with_additional_browser_args(GPU_BROWSER_ARGS)
+        .with_additional_browser_args(&webview_browser_args)
         .with_browser_accelerator_keys(false)
         .with_default_context_menus(false);
     let mut builder = builder
@@ -2152,7 +2165,7 @@ mod tests {
         assert!(native.contains("--max-old-space-size=256"));
         assert!(native.contains("BackForwardCache"));
         assert!(!GPU_BROWSER_ARGS.contains("--enable-zero-copy"));
-        assert!(native.contains("--disk-cache-size=67108864"));
+        assert!(browser_args(256).contains("--disk-cache-size=268435456"));
         assert!(native.contains("--disable-gpu-shader-disk-cache"));
         let dwrite = include_str!("dwrite_text.rs");
         assert!(dwrite.contains("DWriteCreateFactory"));

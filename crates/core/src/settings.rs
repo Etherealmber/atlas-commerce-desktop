@@ -84,6 +84,13 @@ pub struct Settings {
     /// resolves instantly (the forked egui exposes no OS signal, so the
     /// choice is an in-app, persisted toggle).
     pub reduced_motion: bool,
+    /// Pure offline / no-database desktop mode: hide cloud DB-only controls
+    /// and keep the session working from the OS vault and local cache.
+    pub offline_mode: bool,
+    /// Maximum Chromium HTTP/media cache budget in MiB.
+    pub cache_limit_mb: u32,
+    /// App-scoped local storage budget in MiB.
+    pub storage_limit_mb: u32,
 }
 
 impl Default for Settings {
@@ -109,6 +116,9 @@ impl Default for Settings {
             windows_material: true,
             reduced_motion: false,
             sidebar_collapsed: true,
+            offline_mode: false,
+            cache_limit_mb: 128,
+            storage_limit_mb: 256,
         }
     }
 }
