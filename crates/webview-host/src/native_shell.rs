@@ -20,10 +20,10 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FONT_QUALITY, FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT,
-    HGDIOBJ, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RestoreDC,
-    RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
+    FF_DONTCARE, FONT_QUALITY, FillRect, GetObjectW, GetStockObject, GetTextExtentPoint32W, HBRUSH,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -34,14 +34,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DLGC_WANTALLKEYS,
     DLGC_WANTARROWS, DLGC_WANTTAB, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow, KillTimer,
-    LoadCursorW, MSG, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATEAPP, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-    WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, MSG, RegisterClassExW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNA,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATEAPP, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SIZE,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -2124,7 +2125,9 @@ unsafe fn hide_tooltip(context: &ToolbarContext) {
 unsafe fn update_tooltip(context: &ToolbarContext, source_hwnd: HWND, hovered_id: Option<u32>) {
     let changed = {
         let mut tooltip = lock(&context.tooltip);
-        if tooltip.pending == hovered_id {
+        let visible = tooltip.hwnd != 0
+            && unsafe { IsWindowVisible(HWND(tooltip.hwnd as *mut c_void)) }.as_bool();
+        if tooltip.pending == hovered_id && (hovered_id.is_none() || visible) {
             false
         } else {
             tooltip.pending = hovered_id;
@@ -2154,7 +2157,10 @@ unsafe fn show_pending_tooltip(context: &ToolbarContext) {
         let Some(pending) = tooltip.pending else {
             return;
         };
-        if tooltip.shown == Some(pending) || tooltip.hwnd == 0 {
+        if tooltip.hwnd == 0
+            || (tooltip.shown == Some(pending)
+                && unsafe { IsWindowVisible(HWND(tooltip.hwnd as *mut c_void)) }.as_bool())
+        {
             return;
         }
         pending
@@ -3809,6 +3815,29 @@ unsafe fn text(
     flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) {
     unsafe {
+        let mut logfont = LOGFONTW::default();
+        let got_font = GetObjectW(
+            HGDIOBJ(font.0),
+            std::mem::size_of::<LOGFONTW>() as i32,
+            Some((&mut logfont as *mut LOGFONTW).cast::<c_void>()),
+        );
+        let face_end = logfont
+            .lfFaceName
+            .iter()
+            .position(|character| *character == 0)
+            .unwrap_or(logfont.lfFaceName.len());
+        let face = String::from_utf16_lossy(&logfont.lfFaceName[..face_end]);
+        if got_font > 0 && face.eq_ignore_ascii_case("Segoe UI") {
+            let style = crate::dwrite_text::TextStyle {
+                size_px: (-logfont.lfHeight).max(1) as f32,
+                weight: logfont.lfWeight,
+                center: flags.0 & DT_CENTER.0 != 0,
+                ellipsis: flags.0 & DT_END_ELLIPSIS.0 != 0,
+            };
+            if crate::dwrite_text::draw_text(hdc, value, rect, color, style) {
+                return;
+            }
+        }
         let old = SelectObject(hdc, HGDIOBJ(font.0));
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, color);
