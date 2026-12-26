@@ -20,10 +20,10 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FONT_QUALITY, FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT,
-    HGDIOBJ, InvalidateRect, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RestoreDC,
-    RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
+    FF_DONTCARE, FONT_QUALITY, FillRect, GetObjectW, GetStockObject, GetTextExtentPoint32W, HBRUSH,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -3809,6 +3809,29 @@ unsafe fn text(
     flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) {
     unsafe {
+        let mut logfont = LOGFONTW::default();
+        let got_font = GetObjectW(
+            HGDIOBJ(font.0),
+            std::mem::size_of::<LOGFONTW>() as i32,
+            Some((&mut logfont as *mut LOGFONTW).cast::<c_void>()),
+        );
+        let face_end = logfont
+            .lfFaceName
+            .iter()
+            .position(|character| *character == 0)
+            .unwrap_or(logfont.lfFaceName.len());
+        let face = String::from_utf16_lossy(&logfont.lfFaceName[..face_end]);
+        if got_font > 0 && face.eq_ignore_ascii_case("Segoe UI") {
+            let style = crate::dwrite_text::TextStyle {
+                size_px: (-logfont.lfHeight).max(1) as f32,
+                weight: logfont.lfWeight,
+                center: flags.0 & DT_CENTER.0 != 0,
+                ellipsis: flags.0 & DT_END_ELLIPSIS.0 != 0,
+            };
+            if crate::dwrite_text::draw_text(hdc, value, rect, color, style) {
+                return;
+            }
+        }
         let old = SelectObject(hdc, HGDIOBJ(font.0));
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, color);

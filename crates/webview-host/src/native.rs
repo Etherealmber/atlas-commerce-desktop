@@ -68,7 +68,7 @@ use wry::{WebContext, WebViewBuilder};
 /// Preload API injected into the local document. Passwords are passed through
 /// the local custom-scheme request only; responses never carry a token.
 #[cfg(target_os = "windows")]
-const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-translate --disable-extensions --disable-domain-reliability --disable-client-side-phishing-detection --metrics-recording-only --no-first-run --renderer-process-limit=1 --js-flags=--max-old-space-size=256";
+const GPU_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess --enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-2d-canvas --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-translate --disable-extensions --disable-domain-reliability --disable-client-side-phishing-detection --disable-gpu-shader-disk-cache --disable-breakpad --disk-cache-size=67108864 --media-cache-size=33554432 --metrics-recording-only --no-first-run --renderer-process-limit=1 --js-flags=--max-old-space-size=256";
 
 #[cfg(target_os = "windows")]
 fn enforce_per_monitor_v2_dpi_awareness() {
@@ -2152,5 +2152,11 @@ mod tests {
         assert!(native.contains("--max-old-space-size=256"));
         assert!(native.contains("BackForwardCache"));
         assert!(!GPU_BROWSER_ARGS.contains("--enable-zero-copy"));
+        assert!(native.contains("--disk-cache-size=67108864"));
+        assert!(native.contains("--disable-gpu-shader-disk-cache"));
+        let dwrite = include_str!("dwrite_text.rs");
+        assert!(dwrite.contains("DWriteCreateFactory"));
+        assert!(dwrite.contains("D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE"));
+        assert!(shell.contains("crate::dwrite_text::draw_text"));
     }
 }
