@@ -39,7 +39,7 @@ jobs:
       # Trusted code path: the bot script that runs with the issue-writing
       # token and the Groq key always comes from the default branch.
       - name: Check out bot workflow (default branch, trusted)
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       # Untrusted data path: the exact failing revision, including fork PRs,
@@ -47,7 +47,7 @@ jobs:
       # or revision): snippets are then skipped, issue filing continues.
       - name: Check out failing revision as read-only data
         if: github.event.workflow_run.conclusion == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         continue-on-error: true
         with:
           repository: ${{ github.event.workflow_run.head_repository.full_name }}
