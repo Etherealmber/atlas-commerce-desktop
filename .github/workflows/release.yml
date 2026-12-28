@@ -71,7 +71,7 @@ jobs:
       needs_bump: ${{ steps.meta.outputs.needs_bump }}
       bump_sha: ${{ steps.bump.outputs.bump_sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve release metadata
         id: meta
         env:
@@ -219,7 +219,7 @@ jobs:
             msvc-arch: arm64
             pe-machine: "AA64 machine"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           repository: ${{ needs.prepare.outputs.repo }}
           # Empty without a bump (tag push / equal versions): checkout
@@ -421,7 +421,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_REPO: ${{ needs.prepare.outputs.repo }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           repository: ${{ needs.prepare.outputs.repo }}
           # Empty without a bump (tag push / equal versions): checkout
@@ -541,7 +541,7 @@ jobs:
     # signing key.
     environment: release-signing
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           repository: ${{ needs.prepare.outputs.repo }}
           # Empty without a bump (tag push / equal versions): checkout
